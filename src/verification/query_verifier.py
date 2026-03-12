@@ -436,6 +436,44 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             fix_hint=fix_hint,
         )
 
+    async def generate_grain_plan(
+        self,
+        question: str,
+        evidence: str,
+        s1_ddl: str,
+        s2_ddl: str,
+    ) -> list[VerificationTestSpec]:
+        """Generate the grain spec only. Called before the grain fix phase.
+
+        Returns a one-element list containing the grain VerificationTestSpec.
+        Falls back to a default grain spec on any LLM failure.
+        """
+        try:
+            grain_spec = await self._generate_grain_spec(question, evidence, s2_ddl)
+        except Exception as exc:
+            logger.warning("Grain spec raised unexpectedly: %s — using default", exc)
+            grain_spec = _default_grain_spec()
+        return [grain_spec]
+
+    async def generate_optional_plan(
+        self,
+        question: str,
+        evidence: str,
+        s1_ddl: str,
+        s2_ddl: str,
+    ) -> list[VerificationTestSpec]:
+        """Generate optional test specs. Called AFTER the grain fix phase.
+
+        Returns specs for: null, duplicate, ordering, scale, boundary, symmetry.
+        Returns an empty list on any LLM failure.
+        """
+        try:
+            optional_specs = await self._generate_optional_tests(question, evidence, s2_ddl)
+        except Exception as exc:
+            logger.warning("Optional tests raised unexpectedly: %s — returning empty", exc)
+            optional_specs = []
+        return optional_specs
+
     async def generate_plan(
         self,
         question: str,
@@ -446,42 +484,18 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         """
         Generate all applicable verification tests for this question.
 
-        Runs three LLM calls concurrently via asyncio.gather():
-          1. _generate_grain_spec()       — model_fast: grain test only (uses s2_ddl)
-          2. _generate_optional_tests()   — model_powerful: null/duplicate/ordering/scale/boundary/symmetry (uses s2_ddl)
-          3. _generate_column_alignment_spec() — model_fast: dedicated column count (question only)
+        Runs grain spec generation first, then optional tests sequentially.
+        Grain must come before optional so the plan ordering is consistent with
+        the fix_candidates() two-phase execution model.
 
         s1_ddl and s2_ddl are the schema-linked subsets from Op 6; no character
         truncation is applied — the linked schemas are already compact and question-specific.
 
-        Returns specs ordered: grain first, column_alignment second, then optional tests.
+        Returns specs ordered: grain first, then optional tests.
         """
-        grain_task = self._generate_grain_spec(question, evidence, s2_ddl)
-        optional_task = self._generate_optional_tests(question, evidence, s2_ddl)
-        col_task = self._generate_column_alignment_spec(question, evidence)
-
-        results = await asyncio.gather(grain_task, optional_task, col_task, return_exceptions=True)
-        grain_spec, optional_specs, col_spec = results[0], results[1], results[2]
-
-        if isinstance(grain_spec, Exception):
-            logger.warning("Grain spec raised unexpectedly: %s — using default", grain_spec)
-            grain_spec = _default_grain_spec()
-
-        if isinstance(optional_specs, Exception):
-            logger.warning("Optional tests raised unexpectedly: %s — returning empty", optional_specs)
-            optional_specs = []
-
-        if isinstance(col_spec, Exception):
-            logger.warning(
-                "Column alignment spec raised unexpectedly: %s — skipping count check", col_spec
-            )
-            col_spec = VerificationTestSpec(
-                test_type="column_alignment",
-                expected_column_count=None,
-                column_alignment_confidence="low",  # skip on exception
-            )
-
-        return [grain_spec, col_spec, *optional_specs]
+        grain_specs = await self.generate_grain_plan(question, evidence, s1_ddl, s2_ddl)
+        optional_specs = await self.generate_optional_plan(question, evidence, s1_ddl, s2_ddl)
+        return [*grain_specs, *optional_specs]
 
     async def evaluate_candidate(
         self,

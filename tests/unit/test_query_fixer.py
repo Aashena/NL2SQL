@@ -37,7 +37,12 @@ from src.verification.query_verifier import (
     VerificationTestResult,
     VerificationTestSpec,
 )
-from src.fixing.query_fixer import FixedCandidate, QueryFixer, _categorize_error
+from src.fixing.query_fixer import (
+    FixedCandidate,
+    QueryFixer,
+    _categorize_error,
+    _combine_verif_evals,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -125,9 +130,20 @@ def _make_noop_verifier(
     plan: Optional[list[VerificationTestSpec]] = None,
     evaluation: Optional[VerificationEvaluation] = None,
 ) -> QueryVerifier:
-    """Create a mock QueryVerifier that returns empty plan / all-pass evaluation."""
+    """Create a mock QueryVerifier that returns empty plan / all-pass evaluation.
+
+    Mocks generate_grain_plan() and generate_optional_plan() separately so that
+    fix_candidates() (which no longer calls generate_plan()) works correctly.
+    generate_plan() is also mocked for any test that calls it directly.
+    """
     mock_verifier = MagicMock(spec=QueryVerifier)
-    mock_verifier.generate_plan = AsyncMock(return_value=plan or [])
+    specs = plan or []
+    grain_specs = [s for s in specs if s.test_type == "grain"]
+    optional_specs = [s for s in specs if s.test_type != "grain"]
+    mock_verifier.generate_grain_plan = AsyncMock(return_value=grain_specs)
+    mock_verifier.generate_optional_plan = AsyncMock(return_value=optional_specs)
+    # Keep generate_plan mock for any tests that still call it directly.
+    mock_verifier.generate_plan = AsyncMock(return_value=specs)
 
     if evaluation is None:
         evaluation = VerificationEvaluation(
@@ -532,7 +548,7 @@ async def test_parallel_fixing_independent_candidates():
 
 @pytest.mark.asyncio
 async def test_verification_plan_generated_once_per_question():
-    """generate_plan() is called exactly once regardless of candidate count."""
+    """generate_grain_plan() and generate_optional_plan() are each called exactly once."""
     db_path = _make_temp_db()
     try:
         mock_verifier = _make_noop_verifier()
@@ -554,7 +570,8 @@ async def test_verification_plan_generated_once_per_question():
                 cell_matches=[],
             )
 
-        mock_verifier.generate_plan.assert_called_once()
+        mock_verifier.generate_grain_plan.assert_called_once()
+        mock_verifier.generate_optional_plan.assert_called_once()
     finally:
         os.unlink(db_path)
 
@@ -935,17 +952,17 @@ async def test_expensive_tests_run_on_every_iteration():
                 failure_hints=["ORDERING TEST FAILED: Missing ORDER BY  Hint: Add ORDER BY"],
             )
 
+        _ordering_spec = VerificationTestSpec(
+            test_type="ordering",
+            description="test",
+            required_sql_keywords=["ORDER BY"],
+            expected_outcome="has ORDER BY",
+            fix_hint="add ORDER BY",
+            is_critical=False,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="ordering",
-                description="test",
-                required_sql_keywords=["ORDER BY"],
-                expected_outcome="has ORDER BY",
-                fix_hint="add ORDER BY",
-                is_critical=False,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[_ordering_spec])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1027,17 +1044,17 @@ async def test_confidence_penalized_for_critical_verif_failure():
             call_index[0] += 1
             return all_pass_eval if idx == 0 else crit_fail_eval
 
+        _grain_spec_conf = VerificationTestSpec(
+            test_type="grain",
+            description="grain check",
+            verification_sql="SELECT COUNT(*) FROM students",
+            expected_outcome="3 rows",
+            fix_hint="fix grain",
+            is_critical=True,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="grain",
-                description="grain check",
-                verification_sql="SELECT COUNT(*) FROM students",
-                expected_outcome="3 rows",
-                fix_hint="fix grain",
-                is_critical=True,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[_grain_spec_conf])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1107,17 +1124,17 @@ async def test_confidence_bonus_all_verif_pass():
             cid = kwargs.get("candidate_id", "")
             return all_pass_eval if cid == "A" else no_verif_eval
 
+        _ordering_spec_bonus = VerificationTestSpec(
+            test_type="ordering",
+            description="test",
+            required_sql_keywords=["ORDER BY"],
+            expected_outcome="has ORDER BY",
+            fix_hint="add ORDER BY",
+            is_critical=False,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="ordering",
-                description="test",
-                required_sql_keywords=["ORDER BY"],
-                expected_outcome="has ORDER BY",
-                fix_hint="add ORDER BY",
-                is_critical=False,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[_ordering_spec_bonus])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1247,17 +1264,17 @@ async def test_verification_failure_then_fixed():
             call_count[0] += 1
             return failing_eval if call_count[0] == 1 else passing_eval
 
+        _ordering_spec_fix = VerificationTestSpec(
+            test_type="ordering",
+            description="test",
+            required_sql_keywords=["ORDER BY", "LIMIT"],
+            expected_outcome="has ORDER BY and LIMIT",
+            fix_hint="Add ORDER BY gpa DESC LIMIT 5",
+            is_critical=False,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="ordering",
-                description="test",
-                required_sql_keywords=["ORDER BY", "LIMIT"],
-                expected_outcome="has ORDER BY and LIMIT",
-                fix_hint="Add ORDER BY gpa DESC LIMIT 5",
-                is_critical=False,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[_ordering_spec_fix])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1455,3 +1472,778 @@ def test_fix_prompt_ordering_direction_from_question_fallback():
     )
     # "lowest" → ASC derived from question
     assert "ASC" in prompt
+
+
+# ---------------------------------------------------------------------------
+# New Tests: Grain pre-fix phase (_fix_grain, _combine_verif_evals,
+#            _build_grain_fix_prompt, _fix_single integration)
+# ---------------------------------------------------------------------------
+
+def _make_grain_spec(upper_sql: str = "SELECT COUNT(DISTINCT id) FROM students") -> VerificationTestSpec:
+    return VerificationTestSpec(
+        test_type="grain",
+        verification_sql_upper=upper_sql,
+        upper_bound_confidence="high",
+        fix_hint="Add DISTINCT or GROUP BY id to reduce duplicates.",
+    )
+
+
+def _make_grain_pass_eval(candidate_id: str = "test") -> VerificationEvaluation:
+    return VerificationEvaluation(
+        candidate_id=candidate_id,
+        test_results=[VerificationTestResult(
+            test_type="grain", status="pass",
+            actual_outcome="Row count 3 within bounds [1, 3].",
+            is_critical=True,
+        )],
+        all_pass=True,
+        confidence_adjustment=0.0,
+        failure_hints=[],
+    )
+
+
+def _make_grain_fail_eval(candidate_id: str = "test") -> VerificationEvaluation:
+    return VerificationEvaluation(
+        candidate_id=candidate_id,
+        test_results=[VerificationTestResult(
+            test_type="grain", status="fail",
+            actual_outcome="Row count 9 exceeds upper bound 3.",
+            is_critical=True,
+            computed_upper_bound=3,
+            actual_row_count=9,
+        )],
+        all_pass=False,
+        confidence_adjustment=-0.3,
+        failure_hints=["GRAIN TEST FAILED"],
+    )
+
+
+def _make_allpass_eval(candidate_id: str = "test") -> VerificationEvaluation:
+    return VerificationEvaluation(
+        candidate_id=candidate_id,
+        test_results=[],
+        all_pass=True,
+        confidence_adjustment=0.0,
+        failure_hints=[],
+    )
+
+
+# ------ Tests for _fix_grain() ------
+
+@pytest.mark.asyncio
+async def test_fix_grain_grain_passes_no_llm_call():
+    """When grain passes initially, _fix_grain returns unchanged and makes no LLM call."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_pass_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert sql_out == "SELECT * FROM students"
+        assert applied is False
+        assert resolved is False
+        assert grain_result is not None
+        assert grain_result.status == "pass"
+        mock_client.generate.assert_not_called()
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_grain_fails_fix_resolves():
+    """When grain fails and fix SQL passes grain, returns grain-fixed SQL with applied=resolved=True."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        call_count = [0]
+
+        async def side_effect_eval(**kwargs):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return _make_grain_fail_eval()
+            return _make_grain_pass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec])
+        mock_verifier.evaluate_candidate = side_effect_eval
+
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        fixed_sql = "SELECT DISTINCT id FROM students"
+        mock_client = _make_mock_fix_client(fixed_sql)
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List distinct students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is True
+        assert resolved is True
+        assert sql_out == fixed_sql
+        assert grain_result.status == "pass"
+        mock_client.generate.assert_called_once()
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_grain_fails_fix_still_failing():
+    """When grain fix doesn't resolve, original SQL is reverted; applied=True, resolved=False."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),  # always fails
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is True
+        assert resolved is False
+        assert sql_out == "SELECT * FROM students"  # reverted
+        assert grain_result.status == "fail"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_llm_error_reverts():
+    """When LLM raises an error, original SQL is kept; applied=False."""
+    db_path = _make_temp_db()
+    try:
+        from src.llm import LLMError
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = AsyncMock()
+        mock_client.generate = AsyncMock(side_effect=LLMError("timeout"))
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is False
+        assert resolved is False
+        assert sql_out == "SELECT * FROM students"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_same_sql_returned():
+    """When LLM returns same SQL, no-op: applied=False."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        original_sql = "SELECT * FROM students"
+        exec_result = execute_sql(db_path, original_sql)
+
+        # LLM returns same SQL
+        mock_client = _make_mock_fix_client(original_sql)
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, _, _, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql=original_sql,
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is False
+        assert resolved is False
+        assert sql_out == original_sql
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_broken_sql_returned():
+    """When LLM fix SQL fails to execute, original is reverted; applied=True, resolved=False."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        original_sql = "SELECT * FROM students"
+        exec_result = execute_sql(db_path, original_sql)
+
+        # LLM returns broken SQL
+        mock_client = _make_mock_fix_client("SELECT * FROM nonexistent_table")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, _, _, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql=original_sql,
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is True
+        assert resolved is False
+        assert sql_out == original_sql  # reverted
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_skipped_when_upper_bound_confidence_none():
+    """When upper_bound_confidence='none', evaluate_candidate returns skip and no fix is attempted."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = VerificationTestSpec(
+            test_type="grain",
+            verification_sql_upper="SELECT COUNT(*) FROM students",
+            upper_bound_confidence="none",
+            fix_hint="",
+        )
+        # evaluate_candidate returns skip status
+        skip_eval = VerificationEvaluation(
+            candidate_id="test",
+            test_results=[VerificationTestResult(
+                test_type="grain", status="skip",
+                actual_outcome="Skipped (upper_bound_confidence=none).",
+                is_critical=True,
+            )],
+            all_pass=True,
+            confidence_adjustment=0.0,
+            failure_hints=[],
+        )
+        mock_verifier = _make_noop_verifier(plan=[grain_spec], evaluation=skip_eval)
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, _, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is False
+        assert resolved is False
+        assert grain_result.status == "skip"
+        mock_client.generate.assert_not_called()
+    finally:
+        os.unlink(db_path)
+
+
+# ------ Tests for _combine_verif_evals() ------
+
+def _mock_verifier_for_combine() -> QueryVerifier:
+    """A minimal mock verifier for _combine_verif_evals that uses real _compute_adjustment."""
+    real_verifier = QueryVerifier()
+    return real_verifier
+
+
+def test_combine_verif_evals_both_none():
+    """Returns None when both grain_test_result and optional_eval are None."""
+    result = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=None,
+        grain_spec=None,
+        optional_eval=None,
+        verifier=_mock_verifier_for_combine(),
+    )
+    assert result is None
+
+
+def test_combine_verif_evals_grain_only_pass():
+    """With only a passing grain result, returns evaluation with all_pass=True."""
+    grain_result = VerificationTestResult(
+        test_type="grain", status="pass",
+        actual_outcome="Row count within bounds.", is_critical=True,
+    )
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=grain_result,
+        grain_spec=_make_grain_spec(),
+        optional_eval=None,
+        verifier=_mock_verifier_for_combine(),
+    )
+    assert combined is not None
+    assert combined.all_pass is True
+    assert len(combined.test_results) == 1
+    assert combined.test_results[0].test_type == "grain"
+
+
+def test_combine_verif_evals_grain_fail_optional_pass():
+    """Grain fail + optional all-pass → all_pass=False, critical penalty applied."""
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Too many rows.", is_critical=True,
+        computed_upper_bound=3, actual_row_count=9,
+    )
+    grain_spec = _make_grain_spec()
+    grain_spec.fix_hint = "Add DISTINCT."
+    optional_eval = _make_allpass_eval()
+
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=grain_result,
+        grain_spec=grain_spec,
+        optional_eval=optional_eval,
+        verifier=_mock_verifier_for_combine(),
+    )
+    assert combined is not None
+    assert combined.all_pass is False
+    assert combined.confidence_adjustment < 0.0  # critical penalty
+    assert any("GRAIN" in h for h in combined.failure_hints)
+    assert "Add DISTINCT." in combined.failure_hints[0]
+
+
+def test_combine_verif_evals_grain_pass_optional_fail():
+    """Grain pass + optional fail → all_pass=False, minor penalty."""
+    grain_result = VerificationTestResult(
+        test_type="grain", status="pass",
+        actual_outcome="Row count OK.", is_critical=True,
+    )
+    optional_eval = VerificationEvaluation(
+        candidate_id="test",
+        test_results=[VerificationTestResult(
+            test_type="ordering", status="fail",
+            actual_outcome="Missing ORDER BY.", is_critical=False,
+        )],
+        all_pass=False,
+        confidence_adjustment=-0.1,
+        failure_hints=["ORDERING TEST FAILED: Missing ORDER BY.  Hint: Add ORDER BY."],
+    )
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=grain_result,
+        grain_spec=_make_grain_spec(),
+        optional_eval=optional_eval,
+        verifier=_mock_verifier_for_combine(),
+    )
+    assert combined is not None
+    assert combined.all_pass is False
+    assert combined.confidence_adjustment < 0.0
+    assert len(combined.test_results) == 2
+    assert any("ORDERING" in h for h in combined.failure_hints)
+
+
+def test_combine_verif_evals_optional_only():
+    """With grain_test_result=None, result mirrors optional_eval test_results."""
+    optional_eval = VerificationEvaluation(
+        candidate_id="test",
+        test_results=[VerificationTestResult(
+            test_type="null", status="pass",
+            actual_outcome="No NULLs.", is_critical=False,
+        )],
+        all_pass=True,
+        confidence_adjustment=0.0,
+        failure_hints=[],
+    )
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=None,
+        grain_spec=None,
+        optional_eval=optional_eval,
+        verifier=_mock_verifier_for_combine(),
+    )
+    assert combined is not None
+    assert combined.all_pass is True
+    assert len(combined.test_results) == 1
+    assert combined.test_results[0].test_type == "null"
+
+
+# ------ Tests for _build_grain_fix_prompt() ------
+
+def _make_exec_result_rows(rows: list) -> ExecutionResult:
+    return ExecutionResult(success=True, rows=rows, error=None, execution_time=0.0, is_empty=(len(rows) == 0))
+
+
+def test_build_grain_fix_prompt_includes_upper_bound_sql():
+    grain_spec = _make_grain_spec("SELECT COUNT(DISTINCT id) FROM students")
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Row count 9 exceeds upper bound 3.",
+        is_critical=True, computed_upper_bound=3, actual_row_count=9,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([(1, "Alice", 3.9)]),
+    )
+    assert "SELECT COUNT(DISTINCT id) FROM students" in prompt
+    assert "GRAIN TEST FAILED" in prompt
+
+
+def test_build_grain_fix_prompt_extra_rows_direction_text():
+    grain_spec = _make_grain_spec()
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Too many rows.", is_critical=True,
+        computed_upper_bound=10, actual_row_count=150,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([]),
+    )
+    assert "+140 extra rows" in prompt
+    assert "DISTINCT" in prompt or "GROUP BY" in prompt
+
+
+def test_build_grain_fix_prompt_missing_rows_direction_text():
+    grain_spec = _make_grain_spec()
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Too few rows.", is_critical=True,
+        computed_upper_bound=10, actual_row_count=7,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([]),
+    )
+    assert "-3 missing rows" in prompt
+
+
+def test_build_grain_fix_prompt_no_bounds_no_crash():
+    """When computed_upper_bound and actual_row_count are None, no crash; fix_hint still present."""
+    grain_spec = VerificationTestSpec(
+        test_type="grain",
+        verification_sql_upper="SELECT COUNT(*) FROM students",
+        fix_hint="Check your JOIN.",
+    )
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Grain violated.", is_critical=True,
+        computed_upper_bound=None, actual_row_count=None,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([]),
+    )
+    assert "Check your JOIN." in prompt
+    assert "GRAIN TEST FAILED" in prompt
+
+
+# ------ _fix_single() integration tests ------
+
+@pytest.mark.asyncio
+async def test_fix_single_grain_phase_runs_before_optional_loop():
+    """Grain fix phase runs; optional evaluate_candidate called without grain spec."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        ordering_spec = VerificationTestSpec(
+            test_type="ordering",
+            required_sql_keywords=["ORDER BY"],
+            fix_hint="Add ORDER BY gpa DESC.",
+        )
+        # evaluate_candidate call tracking
+        calls: list[list[str]] = []
+
+        async def track_eval(**kwargs):
+            spec_types = [s.test_type for s in kwargs.get("specs", [])]
+            calls.append(spec_types)
+            return _make_allpass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec, ordering_spec])
+        mock_verifier.evaluate_candidate = track_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List students by gpa",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        fc = results[0]
+        # Grain phase may call evaluate_candidate([grain_spec]) — that's expected.
+        # Optional loop calls must NOT include the grain spec alongside other specs.
+        optional_loop_calls = [c for c in calls if c != ["grain"]]
+        for call_spec_types in optional_loop_calls:
+            assert "grain" not in call_spec_types, (
+                f"grain spec leaked into optional loop call: {call_spec_types}"
+            )
+        # Optional loop should have seen the ordering spec
+        assert any("ordering" in c for c in optional_loop_calls), (
+            "ordering spec not passed to optional loop"
+        )
+        assert fc.grain_fix_applied is False  # grain passed on first check
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_single_grain_fix_applied_counts_as_iteration():
+    """When grain fix produces different SQL that resolves grain, fix_iterations == 1."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        eval_call_count = [0]
+
+        async def side_effect_eval(**kwargs):
+            eval_call_count[0] += 1
+            if eval_call_count[0] == 1:
+                return _make_grain_fail_eval()
+            return _make_grain_pass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec])
+        mock_verifier.evaluate_candidate = side_effect_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List distinct students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        fc = results[0]
+        assert fc.grain_fix_applied is True
+        assert fc.grain_fix_resolved is True
+        assert fc.fix_iterations == 1
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_single_no_grain_spec_skips_grain_phase():
+    """When plan has no grain spec, grain phase is skipped and full verif_specs go to optional loop."""
+    db_path = _make_temp_db()
+    try:
+        ordering_spec = VerificationTestSpec(
+            test_type="ordering",
+            required_sql_keywords=["ORDER BY"],
+            fix_hint="Add ORDER BY.",
+        )
+        calls: list[list[str]] = []
+
+        async def track_eval(**kwargs):
+            calls.append([s.test_type for s in kwargs.get("specs", [])])
+            return _make_allpass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[ordering_spec])
+        mock_verifier.evaluate_candidate = track_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        fc = results[0]
+        assert fc.grain_fix_applied is False
+        assert fc.grain_fix_resolved is False
+        # The optional loop should have seen the ordering spec
+        assert any("ordering" in c for c in calls), "ordering spec not passed to optional loop"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_single_exec_failed_skips_grain_phase():
+    """When initial execution fails, grain phase is skipped."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        eval_calls: list = []
+
+        async def track_eval(**kwargs):
+            eval_calls.append(kwargs.get("specs", []))
+            return _make_allpass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec])
+        mock_verifier.evaluate_candidate = track_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        # SQL always fails
+        mock_client = _make_mock_fix_client("SELECT form students")  # stays broken
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT form students")],
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        fc = results[0]
+        assert fc.grain_fix_applied is False
+        assert fc.grain_fix_resolved is False
+        # evaluate_candidate should never have been called (exec always fails → no verif)
+        assert len(eval_calls) == 0
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_optional_plan_generated_after_grain_phase():
+    """generate_optional_plan() is called AFTER all candidates' grain phases complete.
+
+    This enforces constraint 4: the optional verification planning happens after
+    fixing the grain test, not concurrently with it.
+    """
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        call_order: list[str] = []
+
+        # Track grain evaluate_candidate calls
+        grain_eval_count = [0]
+
+        async def track_eval(**kwargs):
+            grain_eval_count[0] += 1
+            call_order.append("grain_eval")
+            return _make_grain_fail_eval()
+
+        mock_verifier = MagicMock(spec=QueryVerifier)
+
+        async def mock_grain_plan(**kwargs):
+            call_order.append("generate_grain_plan")
+            return [grain_spec]
+
+        async def mock_optional_plan(**kwargs):
+            call_order.append("generate_optional_plan")
+            return []
+
+        mock_verifier.generate_grain_plan = mock_grain_plan
+        mock_verifier.generate_optional_plan = mock_optional_plan
+        mock_verifier.evaluate_candidate = track_eval
+        mock_verifier._compute_adjustment = MagicMock(return_value=0.0)
+
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        # Fix LLM returns the same SQL (grain fix won't resolve but generates a call)
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # generate_grain_plan must come before grain_eval,
+        # and generate_optional_plan must come after all grain_eval calls.
+        assert "generate_grain_plan" in call_order
+        assert "generate_optional_plan" in call_order
+
+        gp_idx = call_order.index("generate_grain_plan")
+        op_idx = call_order.index("generate_optional_plan")
+        grain_eval_indices = [i for i, ev in enumerate(call_order) if ev == "grain_eval"]
+
+        assert gp_idx < op_idx, (
+            "generate_grain_plan must be called before generate_optional_plan"
+        )
+        if grain_eval_indices:
+            # All grain evaluations must complete before optional plan is generated
+            assert max(grain_eval_indices) < op_idx, (
+                "generate_optional_plan must be called after all grain evaluations"
+            )
+    finally:
+        os.unlink(db_path)

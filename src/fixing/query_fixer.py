@@ -42,6 +42,7 @@ from src.monitoring.fallback_tracker import FallbackEvent, get_tracker
 from src.verification.query_verifier import (
     QueryVerifier,
     VerificationEvaluation,
+    VerificationTestResult,
     VerificationTestSpec,
     _derive_direction_from_question,
     _extract_limit_from_question,
@@ -154,6 +155,28 @@ class FixedCandidate:
     """Per-iteration debug data (exec + verif state, feedback sent to fixer).
     Populated only when QueryFixer is constructed with trace=True.
     Each entry corresponds to one pass through the fix loop (iteration 0…β)."""
+    grain_fix_applied: bool = field(default=False)
+    """LLM was called during grain pre-fix phase and produced different SQL."""
+    grain_fix_resolved: bool = field(default=False)
+    """Grain test moved from fail → pass after the grain fix attempt."""
+
+
+# ---------------------------------------------------------------------------
+# Grain phase result (internal transport between the two fix phases)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _GrainPhaseResult:
+    """Per-candidate result from the grain pre-fix phase."""
+    sql: str
+    exec_result: ExecutionResult
+    grain_test_result: Optional[VerificationTestResult]
+    grain_fix_applied: bool
+    grain_fix_resolved: bool
+    fix_iterations: int   # 0 or 1 (1 when a different SQL was produced by the grain fixer)
+    iter_trace: list[dict]   # grain trace entry (populated only when trace=True)
+    grain_spec: Optional[VerificationTestSpec] = None
+    """The grain spec used during Phase G; forwarded to _combine_verif_evals()."""
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +344,22 @@ class QueryFixer:
         db_path: str,
         cell_matches: list,
     ) -> list[FixedCandidate]:
-        """Execute + verify + fix all candidates concurrently; return scored results.
+        """Execute + verify + fix all candidates; return scored results.
+
+        Two-phase architecture:
+
+        Phase G (grain, per-question then per-candidate):
+          8.1 — Generate grain spec (one LLM call).
+          8.2 — Execute all candidates (initial pass).
+          8.3 — Run grain pre-fix for all candidates concurrently.
+
+        Phase O (optional tests, per-question then per-candidate):
+          8.4 — Generate optional verification specs (one LLM call, AFTER grain fix).
+          8.5 — Run optional fix loop for all candidates concurrently.
+          8.6 — Normalize confidence scores.
+
+        The optional spec generation (8.4) intentionally runs AFTER all candidates'
+        grain phases (8.3) so that the question-level plan reflects post-grain state.
 
         Parameters
         ----------
@@ -343,26 +381,30 @@ class QueryFixer:
         list[FixedCandidate] — one per input candidate, with confidence scores
         normalized across the pool.
         """
-        # Step 8.1: Generate verification plan once for this question (1 LLM call).
-        verif_specs: list[VerificationTestSpec] = []
         self.last_verif_specs = []
+
+        # ------------------------------------------------------------------
+        # Phase G — Grain plan + initial execution + grain pre-fix
+        # ------------------------------------------------------------------
+
+        # Step 8.1: Generate grain spec (dedicated LLM call, model_fast).
+        grain_spec: Optional[VerificationTestSpec] = None
         try:
-            verif_specs = await self._verifier.generate_plan(
+            grain_specs = await self._verifier.generate_grain_plan(
                 question=question,
                 evidence=evidence or "",
                 s1_ddl=schemas.s1_ddl,
                 s2_ddl=schemas.s2_ddl,
             )
-            self.last_verif_specs = verif_specs
-            if verif_specs:
+            grain_spec = next((s for s in grain_specs if s.test_type == "grain"), None)
+            if grain_spec:
                 logger.debug(
-                    "Verification plan: %d tests for question %.60r",
-                    len(verif_specs),
+                    "Grain spec generated for question %.60r (confidence=%s)",
                     question,
+                    grain_spec.upper_bound_confidence,
                 )
         except Exception as exc:
-            logger.warning("Verification plan generation failed: %s", exc)
-            verif_specs = []
+            logger.warning("Grain plan generation failed: %s", exc)
 
         # Step 8.2: Execute all candidates (initial pass).
         initial_results: list[tuple[SQLCandidate, ExecutionResult]] = []
@@ -370,72 +412,185 @@ class QueryFixer:
             result = execute_sql(db_path, cand.sql)
             initial_results.append((cand, result))
 
-        # Step 8.3: Fix loop — run concurrently per candidate.
-        fix_tasks = [
-            self._fix_single(
+        # Step 8.3: Grain pre-fix for all candidates concurrently.
+        grain_phase_tasks = [
+            self._run_grain_phase(
                 candidate=cand,
                 initial_result=result,
+                grain_spec=grain_spec,
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                db_path=db_path,
+            )
+            for cand, result in initial_results
+        ]
+        grain_phase_outputs: list[_GrainPhaseResult] = list(
+            await asyncio.gather(*grain_phase_tasks)
+        )
+
+        # ------------------------------------------------------------------
+        # Phase O — Optional plan + optional fix loop
+        # ------------------------------------------------------------------
+
+        # Step 8.4: Generate optional specs AFTER grain fix phase completes.
+        optional_specs: list[VerificationTestSpec] = []
+        try:
+            optional_specs = await self._verifier.generate_optional_plan(
+                question=question,
+                evidence=evidence or "",
+                s1_ddl=schemas.s1_ddl,
+                s2_ddl=schemas.s2_ddl,
+            )
+            if optional_specs:
+                logger.debug(
+                    "Optional plan: %d tests for question %.60r",
+                    len(optional_specs),
+                    question,
+                )
+        except Exception as exc:
+            logger.warning("Optional plan generation failed: %s", exc)
+
+        # Store combined spec list for smoke-test introspection.
+        self.last_verif_specs = (
+            ([grain_spec] if grain_spec else []) + optional_specs
+        )
+
+        # Step 8.5: Optional fix loop for all candidates concurrently.
+        optional_phase_tasks = [
+            self._run_optional_phase(
+                candidate=cand,
+                grain_out=grain_out,
+                optional_specs=optional_specs,
                 question=question,
                 evidence=evidence,
                 schemas=schemas,
                 db_path=db_path,
                 cell_matches=cell_matches,
-                verif_specs=verif_specs,
             )
-            for cand, result in initial_results
+            for (cand, _), grain_out in zip(initial_results, grain_phase_outputs)
         ]
-        fixed_candidates: list[FixedCandidate] = await asyncio.gather(*fix_tasks)
+        fixed_candidates: list[FixedCandidate] = list(
+            await asyncio.gather(*optional_phase_tasks)
+        )
 
         # Step 8.6: Normalize confidence scores.
-        fixed_candidates = _normalize_confidence(fixed_candidates)
+        return _normalize_confidence(fixed_candidates)
 
-        return list(fixed_candidates)
-
-    async def _fix_single(
+    async def _run_grain_phase(
         self,
         candidate: SQLCandidate,
         initial_result: ExecutionResult,
+        grain_spec: Optional[VerificationTestSpec],
+        question: str,
+        evidence: str,
+        schemas: "LinkedSchemas",
+        db_path: str,
+    ) -> "_GrainPhaseResult":
+        """Run the grain pre-fix phase for a single candidate.
+
+        Called for all candidates concurrently (step 8.3 of fix_candidates).
+        Returns a _GrainPhaseResult with the (possibly updated) SQL, execution
+        result, and grain evaluation details — ready for _run_optional_phase().
+        """
+        current_sql = candidate.sql
+        current_result = initial_result
+        grain_test_result: Optional[VerificationTestResult] = None
+        grain_fix_applied = False
+        grain_fix_resolved = False
+        fix_iterations = 0
+        iter_trace: list[dict] = []
+
+        if grain_spec is not None and current_result.success and not current_result.is_empty:
+            try:
+                (
+                    current_sql,
+                    current_result,
+                    grain_test_result,
+                    grain_fix_applied,
+                    grain_fix_resolved,
+                ) = await self._fix_grain(
+                    candidate_id=candidate.generator_id,
+                    sql=current_sql,
+                    exec_result=current_result,
+                    grain_spec=grain_spec,
+                    question=question,
+                    evidence=evidence,
+                    schemas=schemas,
+                    db_path=db_path,
+                )
+                if grain_fix_applied:
+                    fix_iterations += 1
+            except Exception as exc:
+                logger.warning(
+                    "Grain pre-fix phase raised unexpectedly for %r: %s — skipping grain fix",
+                    candidate.generator_id,
+                    exc,
+                )
+
+        if self._trace:
+            iter_trace.append({
+                "phase": "grain",
+                "grain_status_before_fix": (
+                    grain_test_result.status if grain_test_result else "skipped"
+                ),
+                "grain_fix_applied": grain_fix_applied,
+                "grain_fix_resolved": grain_fix_resolved,
+                "grain_fixed_sql": current_sql if grain_fix_applied else None,
+            })
+
+        return _GrainPhaseResult(
+            sql=current_sql,
+            exec_result=current_result,
+            grain_test_result=grain_test_result,
+            grain_fix_applied=grain_fix_applied,
+            grain_fix_resolved=grain_fix_resolved,
+            fix_iterations=fix_iterations,
+            iter_trace=iter_trace,
+            grain_spec=grain_spec,
+        )
+
+    async def _run_optional_phase(
+        self,
+        candidate: SQLCandidate,
+        grain_out: "_GrainPhaseResult",
+        optional_specs: list[VerificationTestSpec],
         question: str,
         evidence: str,
         schemas: "LinkedSchemas",
         db_path: str,
         cell_matches: list,
-        verif_specs: list[VerificationTestSpec],
     ) -> FixedCandidate:
-        """Run the two-stage fix loop for a single candidate.
+        """Run the optional-test β-loop for a single candidate.
 
-        Loop runs _BETA + 1 times (indices 0 … _BETA):
-          - Every iteration: Stage A (exec check) + full Stage B (all tests,
-            including expensive LLM-judgment tests).
-          - Iterations 0 … _BETA-1: if either stage fails, fix with combined
-            feedback and continue.
-          - Iteration _BETA (3): final assessment — accept whatever result we
-            have; no further fix is attempted even if tests fail.
-        If both stages pass at any point, the loop breaks early.
+        Called for all candidates concurrently (step 8.5 of fix_candidates), after
+        generate_optional_plan() has been called at the question level.
+
+        Takes the _GrainPhaseResult from _run_grain_phase() as its starting point.
+        Grain spec is intentionally NOT included in optional_specs.
         """
-        current_sql = candidate.sql
-        current_result = initial_result
-        fix_iterations = 0
+        current_sql = grain_out.sql
+        current_result = grain_out.exec_result
+        fix_iterations = grain_out.fix_iterations
         last_verif_eval: Optional[VerificationEvaluation] = None
-        iter_trace: list[dict] = []   # populated only when self._trace is True
+        iter_trace: list[dict] = list(grain_out.iter_trace)  # carry over grain trace
 
+        # ------------------------------------------------------------------
+        # Optional-test fix loop (β iterations, no grain spec)
+        # ------------------------------------------------------------------
         for iteration in range(_BETA + 1):
             is_final_assessment = (iteration == _BETA)
             sql_at_iter_start = current_sql
 
-            # ------------------------------------------------------------------
             # Stage A: Executability check
-            # ------------------------------------------------------------------
             exec_ok = current_result.success and not current_result.is_empty
 
-            # ------------------------------------------------------------------
-            # Stage B: Verification check (only when execution succeeded)
-            # ------------------------------------------------------------------
+            # Stage B: Optional verification check (only when execution succeeded)
             verif_eval: Optional[VerificationEvaluation] = None
-            if exec_ok and verif_specs:
+            if exec_ok and optional_specs:
                 try:
                     verif_eval = await self._verifier.evaluate_candidate(
-                        specs=verif_specs,
+                        specs=optional_specs,
                         candidate_id=candidate.generator_id,
                         sql=current_sql,
                         exec_result=current_result,
@@ -461,7 +616,7 @@ class QueryFixer:
                         iteration=iteration,
                         is_final_assessment=is_final_assessment,
                         sql=sql_at_iter_start,
-                        prev_sql=iter_trace[-1]["sql"] if iter_trace else None,
+                        prev_sql=iter_trace[-1].get("sql") if iter_trace else None,
                         exec_result=current_result,
                         verif_eval=verif_eval,
                         exec_issues_sent=None,
@@ -471,14 +626,14 @@ class QueryFixer:
                     ))
                 break
 
-            # Budget exhausted (final assessment iteration) → accept best result
+            # Budget exhausted → accept best result
             if is_final_assessment:
                 if self._trace:
                     iter_trace.append(_build_iter_entry(
                         iteration=iteration,
                         is_final_assessment=True,
                         sql=sql_at_iter_start,
-                        prev_sql=iter_trace[-1]["sql"] if iter_trace else None,
+                        prev_sql=iter_trace[-1].get("sql") if iter_trace else None,
                         exec_result=current_result,
                         verif_eval=verif_eval,
                         exec_issues_sent=None,
@@ -488,9 +643,7 @@ class QueryFixer:
                     ))
                 break
 
-            # ------------------------------------------------------------------
             # Build combined feedback for the fix prompt
-            # ------------------------------------------------------------------
             exec_issue_lines: list[str] = []
             if not exec_ok:
                 category = _categorize_error(
@@ -499,14 +652,11 @@ class QueryFixer:
                 instruction = _error_instruction(category, current_result.error)
                 exec_issue_lines.append(instruction)
 
-            # Keep failure_hints for trace storage (human-readable summary)
             verif_issue_lines: list[str] = []
             if verif_eval is not None and not verif_eval.all_pass:
                 verif_issue_lines = verif_eval.failure_hints
 
-            # ------------------------------------------------------------------
-            # Build and send fix prompt (with rich per-test verification context)
-            # ------------------------------------------------------------------
+            # Build and send fix prompt (optional-test context only, no grain)
             fix_prompt = self._build_fix_prompt(
                 sql=current_sql,
                 question=question,
@@ -515,7 +665,7 @@ class QueryFixer:
                 cell_matches=cell_matches,
                 exec_issues=exec_issue_lines,
                 verif_eval=verif_eval,
-                verif_specs=verif_specs,
+                verif_specs=optional_specs,
                 exec_result=current_result,
             )
 
@@ -557,13 +707,13 @@ class QueryFixer:
                         iteration=iteration,
                         is_final_assessment=False,
                         sql=sql_at_iter_start,
-                        prev_sql=iter_trace[-1]["sql"] if iter_trace else None,
+                        prev_sql=iter_trace[-1].get("sql") if iter_trace else None,
                         exec_result=current_result,
                         verif_eval=verif_eval,
                         exec_issues_sent=exec_issue_lines,
                         verif_issues_sent=verif_issue_lines,
                         fix_triggered=True,
-                        fix_produced_different_sql=None,  # LLM call failed
+                        fix_produced_different_sql=None,
                     ))
                 break
 
@@ -587,13 +737,13 @@ class QueryFixer:
                         iteration=iteration,
                         is_final_assessment=False,
                         sql=sql_at_iter_start,
-                        prev_sql=iter_trace[-1]["sql"] if iter_trace else None,
+                        prev_sql=iter_trace[-1].get("sql") if iter_trace else None,
                         exec_result=current_result,
                         verif_eval=verif_eval,
                         exec_issues_sent=exec_issue_lines,
                         verif_issues_sent=verif_issue_lines,
                         fix_triggered=True,
-                        fix_produced_different_sql=None,  # produced empty SQL
+                        fix_produced_different_sql=None,
                     ))
                 break
 
@@ -602,7 +752,7 @@ class QueryFixer:
                     iteration=iteration,
                     is_final_assessment=False,
                     sql=sql_at_iter_start,
-                    prev_sql=iter_trace[-1]["sql"] if iter_trace else None,
+                    prev_sql=iter_trace[-1].get("sql") if iter_trace else None,
                     exec_result=current_result,
                     verif_eval=verif_eval,
                     exec_issues_sent=exec_issue_lines,
@@ -611,15 +761,24 @@ class QueryFixer:
                     fix_produced_different_sql=(fixed_sql != sql_at_iter_start),
                 ))
 
-            # Execute the fixed SQL and continue to next iteration
             new_result = execute_sql(db_path, fixed_sql)
             fix_iterations += 1
             current_sql = fixed_sql
             current_result = new_result
 
-        # Compute raw confidence score incorporating verification results
+        # ------------------------------------------------------------------
+        # Combine grain result + optional results for accurate confidence scoring
+        # ------------------------------------------------------------------
+        combined_eval = _combine_verif_evals(
+            candidate_id=candidate.generator_id,
+            grain_test_result=grain_out.grain_test_result,
+            grain_spec=grain_out.grain_spec,
+            optional_eval=last_verif_eval,
+            verifier=self._verifier,
+        )
+
         raw_score = _raw_confidence(
-            current_result, fix_iterations, current_sql, last_verif_eval
+            current_result, fix_iterations, current_sql, combined_eval
         )
 
         return FixedCandidate(
@@ -628,10 +787,237 @@ class QueryFixer:
             generator_id=candidate.generator_id,
             fix_iterations=fix_iterations,
             execution_result=current_result,
-            confidence_score=raw_score,  # will be normalized later
-            verification_results=last_verif_eval,
+            confidence_score=raw_score,
+            verification_results=combined_eval,
             iteration_trace=iter_trace,
+            grain_fix_applied=grain_out.grain_fix_applied,
+            grain_fix_resolved=grain_out.grain_fix_resolved,
         )
+
+    @staticmethod
+    def _build_grain_fix_prompt(
+        sql: str,
+        question: str,
+        evidence: str,
+        schemas: "LinkedSchemas",
+        grain_spec: VerificationTestSpec,
+        grain_result: VerificationTestResult,
+        exec_result: ExecutionResult,
+    ) -> str:
+        """Build a focused fix prompt for a grain (row-count) test failure.
+
+        Provides the LLM with the upper-bound SQL, upper-bound count, actual count,
+        direction of the violation, a sample of result rows, and the schema — all
+        the information needed to fix a specific row-count grain problem without
+        distraction from optional test issues.
+        """
+        # Result sample (first 10 rows — more than usual to surface duplicate rows)
+        row_lines: list[str] = []
+        if exec_result.rows:
+            sample_rows = exec_result.rows[:10]
+            for i, row in enumerate(sample_rows, 1):
+                row_str = f"  Row {i}: {tuple(row)}"
+                if len(row_str) > 120:
+                    row_str = row_str[:117] + "..."
+                row_lines.append(row_str)
+            if len(exec_result.rows) > 10:
+                row_lines.append(f"  ... ({len(exec_result.rows)} rows total)")
+        result_sample = "\n".join(row_lines) if row_lines else "  (no rows)"
+
+        # Direction and diff text
+        direction_text = ""
+        if grain_result.computed_upper_bound is not None and grain_result.actual_row_count is not None:
+            diff = grain_result.actual_row_count - grain_result.computed_upper_bound
+            if diff > 0:
+                direction_text = (
+                    f"+{diff} extra rows — add DISTINCT, fix JOIN grain, or add GROUP BY"
+                )
+            elif diff < 0:
+                direction_text = (
+                    f"{diff} missing rows — check WHERE clause, JOINs, or HAVING"
+                )
+            else:
+                direction_text = "row count matches upper bound (check lower-bound condition)"
+
+        # Upper bound block
+        upper_bound_lines: list[str] = []
+        if grain_spec.verification_sql_upper:
+            upper_bound_lines.append(
+                f"Upper bound SQL (unconditional entity count):\n"
+                f"  {grain_spec.verification_sql_upper}"
+            )
+        if grain_result.computed_upper_bound is not None:
+            upper_bound_lines.append(
+                f"Upper bound row count: {grain_result.computed_upper_bound}"
+            )
+        if grain_result.actual_row_count is not None:
+            upper_bound_lines.append(
+                f"Your query returned: {grain_result.actual_row_count} rows"
+            )
+        if direction_text:
+            upper_bound_lines.append(f"Direction: {direction_text}")
+
+        upper_bound_block = "\n".join(upper_bound_lines) if upper_bound_lines else ""
+
+        fix_hint_line = f"\nFix hint: {grain_spec.fix_hint}" if grain_spec.fix_hint else ""
+
+        return (
+            "You are an expert SQL debugger. Fix the row-count grain issue in the SQL query below.\n\n"
+            "Database Schema (S2):\n"
+            f"{schemas.s2_ddl}\n\n"
+            f"Question: {question}\n"
+            f"Evidence: {evidence or 'None'}\n\n"
+            "GRAIN TEST FAILED — Row count violation:\n\n"
+            "Current SQL:\n"
+            f"{sql}\n\n"
+            "Current result sample:\n"
+            f"{result_sample}\n\n"
+            f"{upper_bound_block}"
+            f"{fix_hint_line}\n\n"
+            "Write only the corrected SQL query. No explanation."
+        )
+
+    async def _fix_grain(
+        self,
+        *,
+        candidate_id: str,
+        sql: str,
+        exec_result: ExecutionResult,
+        grain_spec: VerificationTestSpec,
+        question: str,
+        evidence: str,
+        schemas: "LinkedSchemas",
+        db_path: str,
+    ) -> tuple[str, ExecutionResult, VerificationTestResult, bool, bool]:
+        """Attempt a one-shot grain fix for a candidate whose execution succeeded.
+
+        Evaluates the grain test, and if it fails, makes a single targeted LLM call
+        to fix the row-count violation. If the fix resolves the grain test, returns
+        the fixed SQL; otherwise reverts to the original SQL.
+
+        Returns
+        -------
+        (final_sql, final_exec_result, grain_test_result, grain_fix_applied, grain_fix_resolved)
+
+        grain_fix_applied:  True if the LLM call was made AND produced different SQL
+                            (regardless of whether it resolved the grain test).
+        grain_fix_resolved: True if the grain test now passes after the fix.
+        """
+        # Evaluate grain via the standard evaluate_candidate interface (single spec).
+        # This keeps mocking simple in tests and avoids bypassing the evaluator mixin.
+        try:
+            grain_eval = await self._verifier.evaluate_candidate(
+                specs=[grain_spec],
+                candidate_id=candidate_id,
+                sql=sql,
+                exec_result=exec_result,
+                db_path=db_path,
+                run_expensive=True,
+            )
+            grain_test_result = (
+                grain_eval.test_results[0] if grain_eval.test_results else None
+            )
+        except Exception as exc:
+            logger.warning(
+                "Grain evaluation failed for candidate %r: %s — skipping grain fix",
+                candidate_id,
+                exc,
+            )
+            return sql, exec_result, None, False, False
+
+        if grain_test_result is None or grain_test_result.status != "fail":
+            # Grain passed, skipped, or errored — nothing to fix
+            return sql, exec_result, grain_test_result, False, False
+
+        # Build grain-specific fix prompt
+        grain_fix_prompt = self._build_grain_fix_prompt(
+            sql=sql,
+            question=question,
+            evidence=evidence,
+            schemas=schemas,
+            grain_spec=grain_spec,
+            grain_result=grain_test_result,
+            exec_result=exec_result,
+        )
+
+        # Call the fix LLM
+        try:
+            client = get_client()
+            response = await client.generate(
+                model=settings.model_fast,
+                system=[CacheableText(text="You are an expert SQL debugger.", cache=False)],
+                messages=[{"role": "user", "content": grain_fix_prompt}],
+                tools=[],
+                temperature=0.0,
+                max_tokens=1000,
+            )
+            grain_fixed_sql = clean_sql(response.text or "")
+        except LLMError as exc:
+            logger.warning(
+                "Grain fix LLM call failed for candidate %r: %s — keeping original SQL",
+                candidate_id,
+                exc,
+            )
+            get_tracker().record(FallbackEvent(
+                component="query_fixer",
+                trigger="llm_error",
+                action="grain_fix_skipped",
+                details={"candidate_id": candidate_id, "error": str(exc)},
+            ))
+            return sql, exec_result, grain_test_result, False, False
+
+        if not grain_fixed_sql or grain_fixed_sql == sql:
+            # LLM returned empty or identical SQL — treat as no-op
+            logger.debug(
+                "Grain fix for candidate %r produced no change — keeping original SQL",
+                candidate_id,
+            )
+            return sql, exec_result, grain_test_result, False, False
+
+        # Execute the grain-fixed SQL
+        new_exec_result = execute_sql(db_path, grain_fixed_sql)
+        if not new_exec_result.success or new_exec_result.is_empty:
+            # Grain fix broke the SQL — revert (grain_fix_applied=True: different SQL was produced)
+            logger.debug(
+                "Grain fix for candidate %r produced broken/empty SQL — reverting",
+                candidate_id,
+            )
+            return sql, exec_result, grain_test_result, True, False
+
+        # Re-evaluate grain on the fixed SQL
+        try:
+            new_grain_eval = await self._verifier.evaluate_candidate(
+                specs=[grain_spec],
+                candidate_id=candidate_id,
+                sql=grain_fixed_sql,
+                exec_result=new_exec_result,
+                db_path=db_path,
+                run_expensive=True,
+            )
+            new_grain_result = (
+                new_grain_eval.test_results[0] if new_grain_eval.test_results else None
+            )
+        except Exception:
+            new_grain_result = None
+        grain_resolved = (
+            new_grain_result is not None and new_grain_result.status in ("pass", "skip")
+        )
+
+        if grain_resolved:
+            logger.debug(
+                "Grain fix resolved for candidate %r (%s → %s)",
+                candidate_id,
+                grain_test_result.status,
+                new_grain_result.status,
+            )
+            return grain_fixed_sql, new_exec_result, new_grain_result, True, True
+        else:
+            # Fix didn't resolve grain — revert
+            logger.debug(
+                "Grain fix for candidate %r did not resolve grain test — reverting",
+                candidate_id,
+            )
+            return sql, exec_result, grain_test_result, True, False
 
     @staticmethod
     def _build_fix_prompt(
@@ -692,37 +1078,7 @@ class QueryFixer:
                 ]
                 spec = spec_by_type.get(result.test_type)
                 if spec is not None:
-                    if result.test_type == "grain":
-                        if spec.verification_sql_upper:
-                            lines.append(
-                                f"  Upper bound SQL:\n"
-                                f"    {spec.verification_sql_upper}"
-                            )
-                        elif spec.verification_sql:
-                            lines.append(
-                                f"  Bound SQL:\n"
-                                f"    {spec.verification_sql}"
-                            )
-                        if result.computed_upper_bound is not None and result.actual_row_count is not None:
-                            diff = result.actual_row_count - result.computed_upper_bound
-                            if diff > 0:
-                                direction = (
-                                    f"  → Your result has {diff} extra rows. "
-                                    "Possible causes: missing DISTINCT, wrong JOIN grain, or missing GROUP BY."
-                                )
-                            elif diff < 0:
-                                direction = (
-                                    f"  → Your result has {abs(diff)} fewer rows than expected. "
-                                    "Possible causes: over-filtering in WHERE or incorrect JOIN."
-                                )
-                            else:
-                                direction = "  → Row count matches the upper bound exactly."
-                            lines.append(
-                                f"  Upper bound value: {result.computed_upper_bound} rows\n"
-                                f"  Your query returned: {result.actual_row_count} rows\n"
-                                f"{direction}"
-                            )
-                    elif result.test_type == "column_alignment":
+                    if result.test_type == "column_alignment":
                         if spec.expected_column_count is not None:
                             lines.append(
                                 f"  Expected column count: {spec.expected_column_count}"
@@ -732,22 +1088,22 @@ class QueryFixer:
                             lines.append(
                                 f"  Required keywords: {', '.join(spec.required_sql_keywords)}"
                             )
-                        # Derive direction: spec field → question keywords → default DESC
+                        # Derive direction: spec field → question keywords → None (let fixer decide)
                         direction = (
                             spec.order_by_direction
                             or _derive_direction_from_question(question)
-                            or "DESC"
                         )
                         # Derive LIMIT N: spec field → question regex
                         n_val = spec.order_limit or _extract_limit_from_question(question)
                         col = spec.order_by_column
 
                         col_str = col if col else "<ranking_column>"
+                        dir_str = direction if direction else "<ASC/DESC>"
                         n_str = str(n_val) if n_val is not None else "N"
                         lines.append(
-                            f"  Required clause: ORDER BY {col_str} {direction} LIMIT {n_str}"
+                            f"  Required clause: ORDER BY {col_str} {dir_str} LIMIT {n_str}"
                         )
-                        if col:
+                        if col and direction:
                             dir_label = "highest first" if direction == "DESC" else "lowest first"
                             lines.append(f"  Sort column: '{col}' ({dir_label})")
                         if n_val is not None:
@@ -823,6 +1179,51 @@ class QueryFixer:
 # ---------------------------------------------------------------------------
 # Confidence normalization
 # ---------------------------------------------------------------------------
+
+def _combine_verif_evals(
+    candidate_id: str,
+    grain_test_result: Optional["VerificationTestResult"],
+    grain_spec: Optional[VerificationTestSpec],
+    optional_eval: Optional[VerificationEvaluation],
+    verifier: "QueryVerifier",
+) -> Optional[VerificationEvaluation]:
+    """Merge a grain-phase VerificationTestResult with an optional-phase VerificationEvaluation.
+
+    Used at the end of _run_optional_phase() to produce a single combined VerificationEvaluation
+    for confidence scoring that reflects both the grain pre-fix result and the optional
+    test results from the β-loop.
+    """
+    if grain_test_result is None and optional_eval is None:
+        return None
+
+    all_results: list[VerificationTestResult] = []
+    if grain_test_result is not None:
+        all_results.append(grain_test_result)
+    if optional_eval is not None:
+        all_results.extend(optional_eval.test_results)
+
+    all_pass = all(r.status in ("pass", "skip", "error") for r in all_results)
+    adjustment = verifier._compute_adjustment(all_results)
+
+    failure_hints: list[str] = []
+    # Grain hint: build from grain_spec.fix_hint (optional_eval does not cover grain)
+    if grain_test_result is not None and grain_test_result.status == "fail":
+        grain_hint = (grain_spec.fix_hint if grain_spec else None) or "Review the SQL logic."
+        failure_hints.append(
+            f"GRAIN TEST FAILED: {grain_test_result.actual_outcome}  Hint: {grain_hint}"
+        )
+    # Optional hints: use pre-built hints from optional_eval (rich context already embedded)
+    if optional_eval is not None:
+        failure_hints.extend(optional_eval.failure_hints)
+
+    return VerificationEvaluation(
+        candidate_id=candidate_id,
+        test_results=all_results,
+        all_pass=all_pass,
+        confidence_adjustment=adjustment,
+        failure_hints=failure_hints,
+    )
+
 
 def _normalize_confidence(candidates: list[FixedCandidate]) -> list[FixedCandidate]:
     """Normalize confidence scores to [0, 1] across the candidate pool.
