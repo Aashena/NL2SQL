@@ -201,7 +201,7 @@ async def run(args: argparse.Namespace) -> None:
     print("Running...")
     try:
         col_spec = await verifier._generate_column_alignment_spec(
-            entry.question, entry.evidence, schema_text
+            entry.question, entry.evidence
         )
         print("  STATUS: SUCCESS — no errors")
         _print_spec(col_spec)
@@ -234,7 +234,7 @@ async def run(args: argparse.Namespace) -> None:
     print("Running all three in parallel via asyncio.gather()...")
     try:
         all_specs = await verifier.generate_plan(
-            entry.question, entry.evidence, schema_text
+            entry.question, entry.evidence, s1_ddl=schema_text, s2_ddl=schema_text
         )
         print(f"  STATUS: SUCCESS — {len(all_specs)} total spec(s)")
         for spec in all_specs:

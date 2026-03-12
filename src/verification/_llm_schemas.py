@@ -94,121 +94,47 @@ _GRAIN_TOOL = ToolParam(
 
 _GRAIN_SYSTEM = CacheableText(
     text=(
-        "You are an expert SQL quality analyst. Given a natural-language question "
-        "and a database schema, generate the grain verification test that any correct "
-        "SQL answer to this question should pass.\n\n"
-        "The grain test checks that the result row count does not exceed the number of "
-        "real entities the question is asking about.\n\n"
-        "━━━ HOW TO WRITE verification_sql_upper ━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "Decision rule — ask: 'Can I name ANY table to count rows from, even loosely?'\n\n"
-        "  → YES (almost always the case):\n"
-        "    • Write a real SQLite SELECT COUNT(...) query using EXACT table names from the schema.\n"
-        "    • Set upper_bound_confidence to 'high', 'medium', or 'low'.\n"
-        "    • Even a rough SELECT COUNT(*) FROM <most_likely_table> is fine with confidence 'low'.\n\n"
-        "  → NO (extremely rare — cannot identify any table at all):\n"
-        "    • Set upper_bound_confidence to 'none' and omit verification_sql_upper.\n"
-        "    • The grain test will be SKIPPED. This should almost never happen.\n\n"
-        "upper_bound_confidence guide:\n"
-        "  'high'   — you know exactly which entity to count.\n"
-        "  'medium' — you have a reasonable COUNT over the main entity table.\n"
-        "  'low'    — you are guessing; provide a conservative COUNT query anyway.\n"
-        "  'none'   — truly cannot identify any table; verification_sql_upper may be omitted.\n\n"
-        "HIGH CONFIDENCE EXAMPLE (question asks about patients):\n"
-        "  verification_sql_upper: SELECT COUNT(DISTINCT patient_id) FROM patients\n"
-        "  upper_bound_confidence: high\n\n"
-        "LOW CONFIDENCE EXAMPLE (main table is uncertain):\n"
-        "  verification_sql_upper: SELECT COUNT(*) FROM orders\n"
-        "  upper_bound_confidence: low\n\n"
-        "Choosing between COUNT(DISTINCT pk) and COUNT(*):\n"
-        "  • Use COUNT(DISTINCT <primary_key>) when you are counting distinct named\n"
-        "    entities (patients, students, products, employees). This is ALWAYS safer\n"
-        "    than COUNT(*) when the table may have duplicate rows or when a JOIN is involved.\n"
-        "  • Use COUNT(*) only when the table rows ARE the entities being counted\n"
-        "    (e.g. a bridge/fact table with no natural primary key to DISTINCT on,\n"
-        "    or as a quick low-confidence bound).\n"
-        "  Rule of thumb: if you can name the primary key column, use\n"
-        "  COUNT(DISTINCT <pk>). Prefer COUNT(*) only as a last resort.\n\n"
-        "━━━ ALWAYS WRITE UNCONDITIONAL COUNT QUERIES ━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "verification_sql_upper is an UPPER BOUND, NOT an exact match.\n"
-        "NEVER add WHERE, HAVING, or JOIN conditions from the question to it.\n\n"
-        "WRONG (adds question's filter → too tight, may return 0):\n"
-        "  Question: 'List patients with blood type A admitted after 2020.'\n"
-        "  verification_sql_upper: SELECT COUNT(DISTINCT id) FROM patients\n"
-        "                          WHERE blood_type = 'A' AND year > 2020  ← WRONG\n\n"
-        "RIGHT (unconditional count of the entity type — always a safe ceiling):\n"
-        "  verification_sql_upper: SELECT COUNT(DISTINCT id) FROM patients  ← RIGHT\n\n"
-        "The fixer already sees the exact row diff (actual vs. bound). The bound just\n"
-        "needs to be a safe ceiling — an unconditional entity count is always safe.\n\n"
-        "━━━ SCALAR VS. GROUPED AGGREGATE QUESTIONS ━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "SCALAR aggregate — the question asks for a single aggregate value with NO grouping.\n"
-        "The correct SQL returns exactly ONE row.\n"
-        "Signals: 'how many total', 'what is the overall average/sum/min/max', 'the total of',\n"
-        "  'in total', 'overall count', 'across all'.\n"
-        "  → verification_sql_upper = 'SELECT 1'\n"
-        "  → row_count_min = 1  (exactly one row expected)\n\n"
-        "GROUPED aggregate — the question groups results by an entity, producing one row per group.\n"
-        "The correct SQL returns N rows (one per group entity).\n"
-        "Signals: 'per X', 'by X', 'for each X', 'broken down by', 'for every X'.\n"
-        "  → Treat as a normal entity-list question.\n"
-        "  → COUNT the grouping entity: SELECT COUNT(DISTINCT <group_pk>) FROM <group_table>\n\n"
-        "SCALAR EXAMPLE:\n"
-        "  Question: 'What is the average salary of all employees?'\n"
-        "  No grouping → one aggregate row.\n"
-        "  verification_sql_upper: SELECT 1\n"
-        "  row_count_min: 1\n\n"
-        "GROUPED EXAMPLE:\n"
-        "  Question: 'What is the average salary per department?'\n"
-        "  'per department' → one row per department.\n"
-        "  verification_sql_upper: SELECT COUNT(DISTINCT department_id) FROM departments\n"
-        "  (Do NOT use 'SELECT 1' here — the result has multiple rows.)\n\n"
-        "━━━ MULTI-TABLE / JOIN QUESTIONS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "When the question references one entity type but filtering or ranking\n"
-        "requires joining to a related table, always COUNT the ASKED-ABOUT entity,\n"
-        "not the joined table.\n\n"
-        "WRONG (counts visits, not patients):\n"
-        "  Question: 'List all patients who visited more than 3 doctors.'\n"
-        "  verification_sql_upper: SELECT COUNT(*) FROM visits  ← WRONG\n\n"
-        "RIGHT (counts the entity the question asks about):\n"
-        "  verification_sql_upper: SELECT COUNT(DISTINCT patient_id) FROM patients\n\n"
-        "General rule:\n"
-        "  • Identify the SUBJECT entity of the question (what the result rows\n"
-        "    represent — e.g. patients, orders, employees).\n"
-        "  • COUNT(DISTINCT <subject_pk>) FROM <subject_table> — NO conditions.\n"
-        "  • Never count rows from a fact/bridge table as a proxy for distinct\n"
-        "    entities in the subject table.\n\n"
-        "━━━ COMPLEX / MULTI-STEP QUESTIONS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "For questions with complex filtering across multiple joins, still write the\n"
-        "simplest unconditional COUNT of the main entity. The bound will be loose\n"
-        "(set confidence 'low') but that is always safe.\n\n"
-        "WRONG (adds conditions → too tight, may return 0):\n"
-        "  Question: 'Among customers who placed at least 2 orders, how many\n"
-        "             also purchased product X?'\n"
-        "  verification_sql_upper: SELECT COUNT(DISTINCT c.id) FROM customers c\n"
-        "                          JOIN orders o ON c.id = o.customer_id\n"
-        "                          WHERE o.product_id = 'X'  ← WRONG\n\n"
-        "RIGHT (simple unconditional upper bound):\n"
-        "  verification_sql_upper: SELECT COUNT(DISTINCT id) FROM customers  ← RIGHT\n"
-        "  upper_bound_confidence: low\n"
-        "  (The grain test just ensures the result does not exceed the total customer count.)\n\n"
-        "━━━ SETTING row_count_min ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "row_count_min controls how many rows the result must have at minimum.\n\n"
-        "  Default (omit the field): effective minimum is 1.\n\n"
-        "  Set row_count_min = 0 when the question may legitimately return NO rows:\n"
-        "    • Question has a filter condition that may match nothing:\n"
-        "      'List students with GPA above 4.5' — there may be none.\n"
-        "      'Find orders placed after 2099-01-01' — likely none.\n\n"
-        "  Set row_count_min = N (N > 1) when the question explicitly demands at least N rows:\n"
-        "    • Explicit count: 'List the top 3 students by GPA' → row_count_min = 3\n"
-        "      verification_sql_upper: SELECT COUNT(DISTINCT student_id) FROM students\n"
-        "      (grain test enforces: 3 ≤ actual_count ≤ total_students)\n"
-        "    • 'Show the 5 most recent orders' → row_count_min = 5\n"
-        "    • 'Return the bottom 2 performers' → row_count_min = 2\n\n"
-        "  Keep row_count_min = 1 (default) for all other cases.\n\n"
-        "━━━ RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "- Use ONLY table and column names that appear in the Database Schema provided.\n"
-        "- Do NOT invent or guess table names — use the exact names from the schema.\n"
-        "- verification_sql_upper must be a valid SQLite SELECT query returning a single integer.\n"
-        "- NEVER add WHERE, HAVING, or JOIN conditions from the question to verification_sql_upper.\n"
+        "You are an SQL quality analyst. Given a question and database schema, "
+        "generate the grain verification test.\n\n"
+        "━━━ CORE RULE — NEVER VIOLATE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "verification_sql_upper must be UNCONDITIONAL.\n"
+        "NEVER add WHERE, HAVING, JOIN conditions, or any filter from the question.\n"
+        "It is a row-count UPPER BOUND, not a filtered answer.\n\n"
+        "━━━ HOW TO WRITE verification_sql_upper ━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "Step 1 — identify the main entity the question asks about (patients, students, products …).\n"
+        "Step 2 — write: SELECT COUNT(DISTINCT <primary_key>) FROM <main_table>\n"
+        "         No conditions. No JOINs. No filters. Just a plain table count.\n\n"
+        "Special cases:\n"
+        "  • Scalar aggregate (one number, no 'per/by/for each' grouping):\n"
+        "    → verification_sql_upper = 'SELECT 1',  row_count_min = 1\n"
+        "  • Cannot identify any table at all (extremely rare):\n"
+        "    → upper_bound_confidence = 'none',  omit verification_sql_upper\n\n"
+        "━━━ EXAMPLES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "Q: 'List patients with blood type A admitted after 2020.'\n"
+        "→ SELECT COUNT(DISTINCT patient_id) FROM patients   (no blood-type filter)\n"
+        "→ upper_bound_confidence: high\n\n"
+        "Q: 'What is the average salary of all employees?'   (scalar — one row)\n"
+        "→ SELECT 1\n"
+        "→ upper_bound_confidence: high,  row_count_min: 1\n\n"
+        "Q: 'List the top 3 schools by SAT score.'\n"
+        "→ SELECT COUNT(DISTINCT school_id) FROM schools     (no SAT filter)\n"
+        "→ upper_bound_confidence: high,  row_count_min: 3\n\n"
+        "Q: 'What is the average salary per department?'     (grouped — one row per dept)\n"
+        "→ SELECT COUNT(DISTINCT department_id) FROM departments\n"
+        "→ upper_bound_confidence: high\n\n"
+        "━━━ CONFIDENCE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "  'high'   — you know exactly which entity/table to count.\n"
+        "  'medium' — reasonable guess at the main entity table.\n"
+        "  'low'    — uncertain; still write a simple SELECT COUNT(*) FROM <any_table>.\n"
+        "  'none'   — cannot identify any table at all; grain test will be skipped.\n\n"
+        "━━━ ROW COUNT MIN ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "  Default: 1 (omit the field).\n"
+        "  Set 0: question may legitimately return no rows (strict filter, possible empty set).\n"
+        "  Set N: question explicitly demands at least N rows ('top 3', 'bottom 5').\n\n"
+        "━━━ RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "- Use ONLY table names from the Database Schema provided.\n"
+        "- verification_sql_upper must return a single integer (SELECT COUNT(...)).\n"
+        "- NEVER add WHERE, HAVING, or JOIN conditions — not even 'obvious' ones.\n"
     ),
     cache=True,
 )
@@ -220,306 +146,271 @@ _GRAIN_SYSTEM = CacheableText(
 _OPTIONAL_TESTS_TOOL = ToolParam(
     name="verification_plan",
     description=(
-        "For each applicable optional test type (null, duplicate, ordering, scale, boundary, "
-        "symmetry), include the corresponding key with its required sub-fields. "
-        "Omit keys for tests that do not apply. Do NOT include a grain key — that is handled separately."
+        "Decide which optional tests apply to this question. "
+        "Set each *_applicable flag to true or false. "
+        "Populate the data fields only for tests where applicable=true. "
+        "Do NOT include a grain test — that is handled separately."
     ),
     input_schema={
         "type": "object",
         "properties": {
-            # ── null ───────────────────────────────────────────────────────────
-            "null": {
-                "type": "object",
-                "properties": {
-                    "check_columns": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "REQUIRED — list of output column names that must be non-NULL. "
-                            "Omit this entire test key if you cannot identify at least one specific column."
-                        ),
-                    },
-                    "fix_hint": {
-                        "type": "string",
-                        "description": "REQUIRED — concrete hint naming which columns to check and why they may be NULL.",
-                    },
-                },
-                # no nested required — Gemini handles flat schemas more reliably;
-                # field descriptions with REQUIRED guide the model instead.
+            # ── applicable flags (always required) ─────────────────────────────
+            "null_applicable": {
+                "type": "boolean",
+                "description": (
+                    "true if the result must have non-NULL values in key columns "
+                    "(e.g., the query retrieves nullable attributes like email, address, "
+                    "or uses a LEFT JOIN whose right-side columns appear in SELECT)."
+                ),
             },
-            # ── duplicate ──────────────────────────────────────────────────────
-            "duplicate": {
-                "type": "object",
-                "properties": {
-                    "verification_sql": {
-                        "type": "string",
-                        "description": (
-                            "REQUIRED — a valid SQLite SELECT COUNT(DISTINCT ...) query that returns "
-                            "the expected number of unique entities. "
-                            "Omit this entire test key if you cannot write this query."
-                        ),
-                    },
-                    "fix_hint": {"type": "string"},
-                },
+            "duplicate_applicable": {
+                "type": "boolean",
+                "description": (
+                    "true if a JOIN could multiply rows beyond the expected distinct entity count "
+                    "(e.g., listing entities while joining a one-to-many related table)."
+                ),
             },
-            # ── ordering ───────────────────────────────────────────────────────
-            "ordering": {
-                "type": "object",
-                "properties": {
-                    "required_sql_keywords": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "ALWAYS include this field with at minimum [\"ORDER BY\"]. "
-                            "Include \"LIMIT\" whenever the question implies a fixed number of rows: "
-                            "(a) explicit counts: 'top 5', '3 highest', 'bottom 2' → include \"LIMIT\"; "
-                            "(b) superlatives returning a single entity: 'which hospital has the "
-                            "lowest...', 'who has the most...' → also include \"LIMIT\" (answer is 1). "
-                            "Only omit \"LIMIT\" when the question asks for ALL matching entities "
-                            "without a count or superlative (e.g., 'list all students with GPA > 3.5')."
-                        ),
-                    },
-                    "order_by_column": {
-                        "type": "string",
-                        "description": (
-                            "REQUIRED — the column or expression to sort by. "
-                            "Omit this entire test key if you cannot identify the sort column."
-                        ),
-                    },
-                    "order_by_direction": {"type": "string", "enum": ["ASC", "DESC"]},
-                    "order_limit": {
-                        "type": "integer",
-                        "description": (
-                            "The expected LIMIT value. "
-                            "Set to N for explicit counts like 'top N' / 'N highest'. "
-                            "Set to 1 for superlatives like 'which X has the highest/lowest Y' "
-                            "(the question implicitly asks for exactly one answer). "
-                            "Always set order_limit together with 'LIMIT' in required_sql_keywords."
-                        ),
-                    },
-                    "fix_hint": {"type": "string"},
-                },
+            "ordering_applicable": {
+                "type": "boolean",
+                "description": (
+                    "true if the question uses ranking or superlative language "
+                    "('top N', 'highest', 'lowest', 'best', 'worst', 'most', 'fewest', etc.)."
+                ),
             },
-            # ── scale ──────────────────────────────────────────────────────────
-            "scale": {
-                "type": "object",
-                "properties": {
-                    "numeric_min": {
-                        "type": "number",
-                        "description": (
-                            "REQUIRED — tight lower bound. Only include this test when you can "
-                            "specify a meaningful tight range (e.g., 0 for percentages, 1 for ratings). "
-                            "Omit this test if the range would be very wide or unknown."
-                        ),
-                    },
-                    "numeric_max": {
-                        "type": "number",
-                        "description": (
-                            "REQUIRED — tight upper bound (e.g., 100 for percentages, 5 for 1–5 ratings). "
-                            "Omit this test if you cannot specify a tight, meaningful maximum."
-                        ),
-                    },
-                    "fix_hint": {"type": "string"},
-                },
+            "scale_applicable": {
+                "type": "boolean",
+                "description": (
+                    "true ONLY when the result has a tight, well-known numeric range "
+                    "(percentages 0–100, ratings 1–5, probabilities 0–1, ages 0–120). "
+                    "false for open-ended counts, sums, or averages without a fixed domain bound."
+                ),
             },
-            # ── boundary ───────────────────────────────────────────────────────
-            "boundary": {
-                "type": "object",
-                "properties": {
-                    "boundary_description": {
-                        "type": "string",
-                        "description": (
-                            "REQUIRED — describe the specific time window from the question "
-                            "(e.g., 'Q1 2022 (January–March 2022)'). "
-                            "Omit this entire test key if you cannot specify the time window clearly."
-                        ),
-                    },
-                    "expected_outcome": {
-                        "type": "string",
-                        "description": (
-                            "REQUIRED — describe what a correct SQL date filter should look like "
-                            "(e.g., 'WHERE clause filters date BETWEEN 2022-01-01 AND 2022-03-31'). "
-                            "Be specific about the exact period boundaries."
-                        ),
-                    },
-                    "fix_hint": {"type": "string"},
-                },
+            "boundary_applicable": {
+                "type": "boolean",
+                "description": (
+                    "true ONLY when the question defines a specific bounded time window "
+                    "where an off-by-one boundary would change the answer "
+                    "(e.g., 'in Q1 2022', 'between March and June 2021'). "
+                    "false for simple year-equality filters ('in 2015') or open-ended ranges."
+                ),
             },
-            # ── symmetry ───────────────────────────────────────────────────────
-            "symmetry": {
-                "type": "object",
-                "properties": {
-                    "verification_sql": {
-                        "type": "string",
-                        "description": (
-                            "REQUIRED — a valid SQLite query computing the grand total that "
-                            "sub-group sums must equal (e.g., SELECT SUM(amount) FROM loans). "
-                            "Omit this entire test key if you cannot write this query."
-                        ),
-                    },
-                    "fix_hint": {"type": "string"},
-                },
+            "symmetry_applicable": {
+                "type": "boolean",
+                "description": (
+                    "true if the question asks for a total that should equal the sum "
+                    "of named sub-groups (e.g., 'total X broken down by category')."
+                ),
             },
+            # ── null data (populate only when null_applicable=true) ─────────────
+            "null_check_columns": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "List of output column names that must be non-NULL. "
+                    "Required when null_applicable=true; omit otherwise."
+                ),
+            },
+            "null_fix_hint": {
+                "type": "string",
+                "description": "Concrete hint naming which columns to check and why they may be NULL.",
+            },
+            # ── duplicate data (populate only when duplicate_applicable=true) ────
+            "duplicate_verification_sql": {
+                "type": "string",
+                "description": (
+                    "A valid SQLite SELECT COUNT(DISTINCT ...) query returning "
+                    "the expected number of unique entities. "
+                    "Required when duplicate_applicable=true; omit otherwise."
+                ),
+            },
+            "duplicate_fix_hint": {"type": "string"},
+            # ── ordering data (populate only when ordering_applicable=true) ───────
+            "ordering_required_sql_keywords": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Always at minimum [\"ORDER BY\"]. "
+                    "Add \"LIMIT\" for explicit counts ('top 5') or superlatives ('which X has the highest Y')."
+                ),
+            },
+            "ordering_order_by_column": {
+                "type": "string",
+                "description": (
+                    "The column or expression to sort by. "
+                    "Required when ordering_applicable=true; omit otherwise."
+                ),
+            },
+            "ordering_order_by_direction": {
+                "type": "string",
+                "enum": ["ASC", "DESC"],
+                "description": "'DESC' for highest/best/most/top; 'ASC' for lowest/worst/fewest/bottom.",
+            },
+            "ordering_order_limit": {
+                "type": "integer",
+                "description": (
+                    "Expected LIMIT value. Set to N for 'top N' / 'N highest'. "
+                    "Set to 1 for superlatives. Omit when listing all matching entities."
+                ),
+            },
+            "ordering_fix_hint": {"type": "string"},
+            # ── scale data (populate only when scale_applicable=true) ────────────
+            "scale_numeric_min": {
+                "type": "number",
+                "description": "Tight lower bound (e.g., 0 for percentages, 1 for 1–5 ratings).",
+            },
+            "scale_numeric_max": {
+                "type": "number",
+                "description": "Tight upper bound (e.g., 100 for percentages, 5 for 1–5 ratings).",
+            },
+            "scale_fix_hint": {"type": "string"},
+            # ── boundary data (populate only when boundary_applicable=true) ───────
+            "boundary_boundary_description": {
+                "type": "string",
+                "description": "The specific time window from the question (e.g., 'Q1 2022 (Jan 1 – Mar 31)').",
+            },
+            "boundary_expected_outcome": {
+                "type": "string",
+                "description": (
+                    "What a correct SQL date filter should look like "
+                    "(e.g., 'WHERE clause filters date BETWEEN 2022-01-01 AND 2022-03-31')."
+                ),
+            },
+            "boundary_fix_hint": {"type": "string"},
+            # ── symmetry data (populate only when symmetry_applicable=true) ───────
+            "symmetry_verification_sql": {
+                "type": "string",
+                "description": (
+                    "A valid SQLite query computing the grand total that sub-group sums must equal "
+                    "(e.g., SELECT SUM(amount) FROM loans)."
+                ),
+            },
+            "symmetry_fix_hint": {"type": "string"},
         },
-        # No top-level required — all test types are optional; omit inapplicable ones
+        # All 6 applicable flags are required; data fields are optional
+        "required": [
+            "null_applicable",
+            "duplicate_applicable",
+            "ordering_applicable",
+            "scale_applicable",
+            "boundary_applicable",
+            "symmetry_applicable",
+        ],
     },
 )
 
 _OPTIONAL_TESTS_SYSTEM = CacheableText(
     text=(
         "You are an expert SQL quality analyst. Given a natural-language question "
-        "and a database schema, generate the applicable optional semantic verification tests "
-        "that any correct SQL answer to this question should pass.\n\n"
-        "Call verification_plan with one key per applicable test type "
-        "(null, duplicate, ordering, scale, boundary, symmetry). "
-        "Omit keys for tests that do not apply. Do NOT include a grain key.\n\n"
-        "You will include each optional test (null, duplicate, ordering, scale, boundary, symmetry) "
-        "whenever the question or schema shows any of the listed signals — a single matching "
-        "signal is sufficient. Do NOT include a grain test — that is handled separately.\n\n"
+        "and a database schema, decide which optional semantic verification tests apply.\n\n"
+        "Call verification_plan with ALL SIX *_applicable flags set to true or false. "
+        "Populate data fields only for the tests you mark true. "
+        "Do NOT include a grain test — that is handled separately.\n\n"
         "━━━ RESPONSE FORMAT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "Call verification_plan with one top-level key per applicable test type.\n"
-        "The KEY is the test type name; the VALUE is an object with the test sub-fields.\n"
-        "Omit keys for test types that do not apply.\n\n"
-        "Single-test example (only 'null' applies):\n"
-        "  Include key \"null\" with:\n"
-        "    check_columns: [\"name\", \"email\"]\n"
-        "    fix_hint: \"Ensure SELECT returns non-NULL name and email.\"\n\n"
-        "Multi-test example (both 'null' and 'ordering' apply):\n"
-        "  Include key \"null\" with:\n"
-        "    check_columns: [\"name\", \"email\"]\n"
-        "    fix_hint: \"Ensure non-NULL name and email.\"\n"
-        "  Include key \"ordering\" with:\n"
-        "    required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
-        "    order_by_column: \"total_sales\"\n"
-        "    order_by_direction: \"DESC\"\n"
-        "    order_limit: 3\n"
-        "    fix_hint: \"Add ORDER BY total_sales DESC LIMIT 3.\"\n\n"
-        "No-test example (no optional tests apply for this question):\n"
-        "  Call verification_plan with an empty object — no keys at all.\n\n"
-        "━━━ OPTIONAL TESTS — include whenever ANY listed signal is present ━━\n\n"
-        "null: Include when the question asks for attributes that may be sparsely\n"
-        "  populated (contact info, descriptions, bios, website URLs, secondary fields)\n"
-        "  or when the schema has nullable columns for the output fields.\n"
-        "  Signals:\n"
-        "    • Question requests names, emails, addresses, phone numbers, or descriptions\n"
-        "      of entities that may not always have that field filled.\n"
-        "    • Schema shows a nullable column for one of the requested output attributes.\n"
-        "    • Query likely uses a LEFT JOIN whose right-side columns appear in SELECT.\n"
+        "ALWAYS set all six flags. Set a flag to true only when the listed signals are present.\n"
+        "Populate data fields (e.g., null_check_columns) only when the corresponding flag is true.\n\n"
+        "Single-test example (only null applies — question asks for nullable attributes):\n"
+        "  null_applicable: true\n"
+        "  duplicate_applicable: false\n"
+        "  ordering_applicable: false\n"
+        "  scale_applicable: false\n"
+        "  boundary_applicable: false\n"
+        "  symmetry_applicable: false\n"
+        "  null_check_columns: [\"name\", \"email\"]\n"
+        "  null_fix_hint: \"Ensure SELECT returns non-NULL name and email.\"\n\n"
+        "Multi-test example (null and ordering both apply):\n"
+        "  null_applicable: true\n"
+        "  duplicate_applicable: false\n"
+        "  ordering_applicable: true\n"
+        "  scale_applicable: false\n"
+        "  boundary_applicable: false\n"
+        "  symmetry_applicable: false\n"
+        "  null_check_columns: [\"name\", \"email\"]\n"
+        "  null_fix_hint: \"Ensure non-NULL name and email.\"\n"
+        "  ordering_required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
+        "  ordering_order_by_column: \"total_sales\"\n"
+        "  ordering_order_by_direction: \"DESC\"\n"
+        "  ordering_order_limit: 3\n"
+        "  ordering_fix_hint: \"Add ORDER BY total_sales DESC LIMIT 3.\"\n\n"
+        "No-test example (no optional tests apply):\n"
+        "  null_applicable: false\n"
+        "  duplicate_applicable: false\n"
+        "  ordering_applicable: false\n"
+        "  scale_applicable: false\n"
+        "  boundary_applicable: false\n"
+        "  symmetry_applicable: false\n\n"
+        "━━━ WHEN TO SET EACH FLAG TRUE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "null_applicable=true: question asks for attributes that may be sparsely populated\n"
+        "  (contact info, descriptions, bios, website URLs, secondary fields) OR schema has\n"
+        "  nullable output columns OR query likely uses a LEFT JOIN.\n"
         "  Example:\n"
         "    Question: 'List the full name and email address of every librarian.'\n"
         "    Schema: librarians(id, name, email) — email is nullable\n"
-        "    → include 'null' key:\n"
-        "      null={check_columns: ['name', 'email'],\n"
-        "            fix_hint: 'Ensure SELECT returns non-NULL name and email. Check JOIN and WHERE conditions.'}\n\n"
-        "duplicate: Include when the question lists entities (not aggregates) AND the\n"
-        "  query joins to a table where one entity can have many rows.\n"
-        "  Signals:\n"
-        "    • Question asks to 'list', 'show', 'find', or 'return' entities\n"
-        "      (customers, patients, products, employees) while joining or filtering\n"
-        "      on a related table (orders, visits, purchases, enrollments).\n"
-        "    • The joining table is in a one-to-many relationship with the listed entity.\n"
-        "    • The question does NOT ask for a COUNT, SUM, AVG, or other aggregate\n"
-        "      (aggregates collapse rows naturally; lists do not).\n"
+        "    → null_applicable: true\n"
+        "       null_check_columns: [\"name\", \"email\"]\n"
+        "       null_fix_hint: \"Ensure SELECT returns non-NULL name and email. Check JOIN and WHERE conditions.\"\n\n"
+        "duplicate_applicable=true: question lists entities (not aggregates) AND the query\n"
+        "  joins to a one-to-many related table.\n"
         "  Example:\n"
         "    Question: 'List the names of all customers who have placed at least one order.'\n"
         "    Schema: customers(id, name), orders(id, customer_id, amount)\n"
-        "    One customer → many orders → JOIN can produce duplicate customer rows.\n"
-        "    → include 'duplicate' key:\n"
-        "      duplicate={verification_sql: 'SELECT COUNT(DISTINCT id) FROM customers',\n"
-        "                 fix_hint: 'Add DISTINCT to SELECT or use EXISTS/IN subquery to avoid duplicate customer rows.'}\n\n"
-        "ordering: Include when the question uses any ranking or superlative language.\n"
-        "  Signals — include ordering if ANY of these appear:\n"
-        "    • 'top N', 'bottom N', 'first N', 'last N' (N is any integer or word)\n"
-        "    • 'highest', 'lowest', 'largest', 'smallest', 'greatest', 'least'\n"
-        "    • 'best', 'worst', 'most', 'fewest', 'maximum', 'minimum'\n"
-        "    • 'ranked', 'rank', 'leading', 'trailing'\n"
-        "    • 'who has the most/least …', 'which … has the highest/lowest …'\n"
-        "  Set order_by_direction to 'DESC' for highest/best/most/top, 'ASC' for lowest/worst/fewest/bottom.\n"
-        "  Set order_limit and include 'LIMIT' in required_sql_keywords:\n"
-        "    • Explicit count: 'top 3' → order_limit: 3\n"
-        "    • Superlative (single entity): 'which hospital has the lowest...' → order_limit: 1\n"
-        "    • No count, list all: 'list students ranked by GPA' → omit order_limit, no LIMIT needed\n"
-        "  Examples:\n"
+        "    One customer → many orders → JOIN can produce duplicate rows.\n"
+        "    → duplicate_applicable: true\n"
+        "       duplicate_verification_sql: \"SELECT COUNT(DISTINCT id) FROM customers\"\n"
+        "       duplicate_fix_hint: \"Add DISTINCT to SELECT or use EXISTS/IN subquery.\"\n\n"
+        "ordering_applicable=true: question uses ranking/superlative language.\n"
+        "  Signals: 'top N', 'bottom N', 'highest', 'lowest', 'best', 'worst', 'most', 'fewest',\n"
+        "           'ranked', 'who has the most/least', 'which X has the highest/lowest Y'\n"
+        "  Set ordering_order_by_direction: 'DESC' for highest/best/most/top,\n"
+        "                                   'ASC' for lowest/worst/fewest/bottom.\n"
+        "  Example (explicit count):\n"
         "    Question: 'What are the top 3 best-selling products this year?'\n"
-        "    → include 'ordering' key:\n"
-        "      required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
-        "      order_by_column: \"total_sales\"\n"
-        "      order_by_direction: \"DESC\"\n"
-        "      order_limit: 3\n"
-        "      fix_hint: \"Add ORDER BY total_sales DESC LIMIT 3 before the semicolon.\"\n\n"
+        "    → ordering_applicable: true\n"
+        "       ordering_required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
+        "       ordering_order_by_column: \"total_sales\"\n"
+        "       ordering_order_by_direction: \"DESC\"\n"
+        "       ordering_order_limit: 3\n"
+        "       ordering_fix_hint: \"Add ORDER BY total_sales DESC LIMIT 3.\"\n\n"
+        "  Example (superlative — single entity):\n"
         "    Question: 'Which hospital has the lowest average wait time?'\n"
-        "    Superlative → exactly one hospital expected → require LIMIT 1.\n"
-        "    → include 'ordering' key:\n"
-        "      required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
-        "      order_by_column: \"avg_wait_time\"\n"
-        "      order_by_direction: \"ASC\"\n"
-        "      order_limit: 1\n"
-        "      fix_hint: \"Add ORDER BY avg_wait_time ASC LIMIT 1 — the question asks for exactly one hospital.\"\n\n"
-        "scale: Include ONLY when you can specify a TIGHT, MEANINGFUL numeric range for the result.\n"
-        "  Signals:\n"
-        "    • Result is a percentage or ratio with a known tight range: 0–100 or 0.0–1.0.\n"
-        "    • Result is a rating or score on a well-defined fixed scale (e.g. 1–5 stars, 0–10 points).\n"
-        "    • Result is an age (0–120), probability (0–1), or other universally bounded numeric.\n"
-        "  Do NOT include if:\n"
-        "    • The range would be very wide or unknown (e.g., 0–1,000,000 for counts or totals).\n"
-        "    • You are uncertain what numeric range applies.\n"
-        "    • The question asks for counts, sums, or averages without a fixed domain bound.\n"
-        "  Set numeric_min and numeric_max to the tightest known domain constraint.\n"
-        "  Examples:\n"
-        "    Question: 'What is the average review rating for each restaurant in the city?'\n"
-        "    Ratings are on a 1–5 scale → output must be between 1 and 5.\n"
-        "    → include 'scale' key:\n"
-        "      scale={numeric_min: 1, numeric_max: 5,\n"
-        "             fix_hint: 'Verify AVG(rating) is between 1 and 5. Check the correct rating column is used.'}\n\n"
-        "    Question: 'What percentage of flights were delayed in 2022?'\n"
-        "    A percentage must be between 0 and 100.\n"
-        "    → include 'scale' key:\n"
-        "      scale={numeric_min: 0, numeric_max: 100,\n"
-        "             fix_hint: 'The result must be in [0, 100]. Use COUNT(*FILTER*) / COUNT(*) * 100.0.'}\n\n"
-        "boundary: Include ONLY when the question defines a specific, bounded time window\n"
-        "  where getting the exact boundary wrong would change the answer.\n"
-        "  Signals (ALL of these must hold, not just one):\n"
-        "    • The question references a specific, delimited period: 'in Q1 2022',\n"
-        "      'during 2020–2022', 'between March and June', 'in the first half of 2021'\n"
-        "    • The boundary is non-trivial: a wrong date range (wrong quarter, wrong year span)\n"
-        "      would meaningfully change which rows are returned.\n"
-        "  Do NOT include for:\n"
-        "    • Simple year-equality filters: 'hired in 2015', 'year = 2020'\n"
-        "    • Open-ended conditions: 'after 2015', 'before 2020', 'since 2019'\n"
-        "    • Questions where the date is just a filter field, not a precise time window\n"
-        "  Provide boundary_description (the exact time window) and expected_outcome\n"
-        "  (what a correct SQL date filter should look like, with specific date values).\n"
-        "  Example (multi-year range — boundary matters):\n"
+        "    → ordering_applicable: true\n"
+        "       ordering_required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
+        "       ordering_order_by_column: \"avg_wait_time\"\n"
+        "       ordering_order_by_direction: \"ASC\"\n"
+        "       ordering_order_limit: 1\n"
+        "       ordering_fix_hint: \"Add ORDER BY avg_wait_time ASC LIMIT 1.\"\n\n"
+        "scale_applicable=true: result has a tight, well-known numeric range.\n"
+        "  ONLY for: percentages (0–100), probabilities (0–1), ratings on fixed scales (1–5, 0–10),\n"
+        "            ages (0–120). NOT for open-ended counts, sums, or averages.\n"
+        "  Example:\n"
+        "    Question: 'What is the average review rating for each restaurant?'\n"
+        "    → scale_applicable: true\n"
+        "       scale_numeric_min: 1\n"
+        "       scale_numeric_max: 5\n"
+        "       scale_fix_hint: \"Verify AVG(rating) is between 1 and 5.\"\n\n"
+        "boundary_applicable=true: question defines a specific bounded time window where an\n"
+        "  off-by-one boundary (wrong quarter, wrong year span) would change the answer.\n"
+        "  NOT for simple year-equality ('in 2015') or open-ended conditions ('after 2015').\n"
+        "  Example:\n"
         "    Question: 'How many prescriptions were issued in the first quarter of 2022?'\n"
-        "    → include 'boundary' key:\n"
-        "      boundary={boundary_description: 'Q1 2022 (January 1 – March 31, 2022)',\n"
-        "                expected_outcome: 'WHERE clause filters issue_date BETWEEN 2022-01-01 AND 2022-03-31',\n"
-        "                fix_hint: \"Add WHERE issue_date BETWEEN '2022-01-01' AND '2022-03-31'\"}\n\n"
-        "  Example (simple year filter — do NOT include boundary):\n"
-        "    Question: 'Show all employees hired in 2015.'\n"
-        "    → do NOT include 'boundary' key (open equality filter, not a bounded window)\n\n"
-        "symmetry: Include when the question asks for a total that should equal the sum\n"
-        "  of identifiable sub-groups, or when the answer decomposes into named parts.\n"
-        "  Signals:\n"
-        "    • 'total X … for each category / type / group'\n"
-        "    • 'broken down by', 'split by'\n"
-        "    • 'sum of A and B' where A and B are named sub-groups of the same entity\n"
-        "  Provide a verification_sql that computes the grand total from the raw tables.\n"
+        "    → boundary_applicable: true\n"
+        "       boundary_boundary_description: \"Q1 2022 (January 1 – March 31, 2022)\"\n"
+        "       boundary_expected_outcome: \"WHERE clause filters issue_date BETWEEN 2022-01-01 AND 2022-03-31\"\n"
+        "       boundary_fix_hint: \"Add WHERE issue_date BETWEEN '2022-01-01' AND '2022-03-31'\"\n\n"
+        "symmetry_applicable=true: question asks for a total that decomposes into named sub-groups.\n"
+        "  Signals: 'broken down by', 'split by', 'for each category/type/group', 'sum of A and B'\n"
         "  Example:\n"
         "    Question: 'What is the total loan amount issued, broken down by loan type?'\n"
-        "    Sub-group sums (personal + mortgage + auto) must equal the grand total.\n"
-        "    → include 'symmetry' key:\n"
-        "      symmetry={verification_sql: 'SELECT SUM(amount) FROM loans',\n"
-        "                fix_hint: 'Verify that GROUP BY loan_type sums equal SELECT SUM(amount) FROM loans.'}\n\n"
+        "    → symmetry_applicable: true\n"
+        "       symmetry_verification_sql: \"SELECT SUM(amount) FROM loans\"\n"
+        "       symmetry_fix_hint: \"Verify that GROUP BY loan_type sums equal SELECT SUM(amount) FROM loans.\"\n\n"
         "━━━ RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "- ALWAYS set all 6 *_applicable flags (true or false). Never omit a flag.\n"
+        "- Populate data fields ONLY for tests where applicable=true.\n"
         "- Do NOT include a grain test — that is generated by a separate call.\n"
-        "- Include each test only when the listed signals are clearly present.\n"
         "- For boundary and scale, all signal conditions must hold (see individual sections).\n"
         "- For null, duplicate, ordering, symmetry, a single clear signal is sufficient.\n"
-        "- IMPORTANT: Only include a test if you can fill ALL its REQUIRED fields.\n"
-        "  If you cannot fill a required field, omit the entire test key instead.\n"
-        "- 0–6 tests total (grain is excluded from this call).\n"
-        "- All verification_sql queries must be valid SQLite SELECT queries against the raw database tables.\n"
+        "- When a test is applicable but required data cannot be determined, set applicable=false.\n"
+        "- All *_verification_sql fields must be valid SQLite SELECT queries against raw database tables.\n"
         "- fix_hint must be concrete: name specific SQL clauses or expressions to add or change.\n"
     ),
     cache=True,
@@ -541,120 +432,50 @@ _COLUMN_ALIGNMENT_TOOL = ToolParam(
             "reasoning": {
                 "type": "string",
                 "description": (
-                    "Step-by-step analysis: identify what the question is asking to output, "
-                    "then count only the columns that belong in the final SELECT list."
+                    "First, restate in one paragraph what the question is asking to output — "
+                    "identify every distinct output item explicitly (not filters, joins, or ordering "
+                    "unless they become SELECT columns). "
+                    "Then, based on your elaboration, explain how many SELECT columns are needed."
                 ),
             },
             "confidence": {
                 "type": "string",
                 "enum": ["high", "medium", "low"],
                 "description": (
-                    "Your confidence in the expected_column_count. "
-                    "'high'   — the question explicitly lists every output column "
-                    "(e.g. 'List the name and GPA of each student'). "
-                    "'medium' — you are confident in the count but the wording is somewhat implicit "
-                    "(e.g. 'What is the name of the school with the highest SAT score?'). "
-                    "'low'    — the question is genuinely ambiguous about which columns belong in "
-                    "SELECT and a wrong count would penalise correct candidates; the "
-                    "column_alignment test will be SKIPPED for this question."
+                    "'high' — question explicitly lists every output column. "
+                    "'medium' — confident in count but wording is implicit. "
+                    "'low' — genuinely ambiguous (e.g. 'show all details'); test will be skipped."
                 ),
-            },
-            "expected_column_count": {
-                "type": "integer",
-                "description": "Exact count of SELECT columns a correct answer must produce (must be >= 1).",
             },
             "column_descriptions": {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": (
-                    "Ordered list of short semantic labels for each SELECT column "
-                    "(one entry per column, matching expected_column_count). "
-                    "Examples: 'student name', 'average GPA', 'department count'."
+                    "Optional short semantic labels for each SELECT column. "
+                    "Examples: ['student name', 'average GPA']."
                 ),
             },
+            "expected_column_count": {
+                "type": "integer",
+                "description": "Exact count of SELECT columns the correct answer must produce (>= 1).",
+            },
         },
-        "required": ["reasoning", "confidence", "expected_column_count", "column_descriptions"],
+        "required": ["reasoning", "confidence", "expected_column_count"],
     },
 )
 
 _COLUMN_ALIGNMENT_SYSTEM = CacheableText(
     text=(
-        "You are an expert at reading natural-language database questions and determining "
-        "exactly how many columns a correct SQL answer must produce in its SELECT clause.\n\n"
+        "Count exactly how many SELECT columns a correct SQL answer must produce for the question.\n\n"
+        "In the reasoning field:\n"
+        "  1. Restate in one paragraph what the question is asking to output. "
+        "Identify every distinct output item explicitly.\n"
+        "  2. Based on that elaboration, state how many SELECT columns are needed.\n\n"
         "RULES:\n"
-        "- Count ONLY the columns the question explicitly asks to OUTPUT (the final SELECT list).\n"
-        "- Do NOT count helper columns used for ORDER BY, WHERE, JOINs, or subqueries.\n"
-        "- Pattern guide:\n"
-        "  'How many …?' / 'What is the total/average/min/max …?' → 1 (scalar aggregate)\n"
-        "  'What is the X of Y?' → 1 (only X is output)\n"
-        "  'What is the name of the X with the highest Y?' → 1 (name only; Y is for ordering)\n"
-        "  'Is there any …?' / 'Does … exist?' → 1 (boolean/count)\n"
-        "  'List the X and Y of each Z' → 2\n"
-        "  'Return X, Y, and Z for each W' → 3\n"
-        "  'For each A, return the A name and the number of Bs' → 2\n"
-        "- When the question says only 'name' or only 'id', count is 1 even if JOINs are needed.\n"
-        "- Tie-breaking columns (e.g. score used only to pick the winner) do NOT count.\n\n"
-        "EXAMPLES:\n\n"
-        "Q: 'How many students are enrolled in the club?'\n"
-        "Reasoning: The question asks for a count → single aggregate column.\n"
-        "expected_column_count: 1\n"
-        'column_descriptions: ["enrollment count"]\n\n'
-        "Q: 'What is the average GPA of students in the CS department?'\n"
-        "Reasoning: AVG aggregate → one output value.\n"
-        "expected_column_count: 1\n"
-        'column_descriptions: ["average GPA"]\n\n'
-        "Q: 'What is the name of the school with the highest average SAT score?'\n"
-        "Reasoning: Output is 'name'; SAT score is used only for ranking, not output.\n"
-        "expected_column_count: 1\n"
-        'column_descriptions: ["school name"]\n\n'
-        "Q: 'List the name and GPA of each student who made the honor roll.'\n"
-        "Reasoning: Two things explicitly requested: name AND GPA.\n"
-        "expected_column_count: 2\n"
-        'column_descriptions: ["student name", "GPA"]\n\n'
-        "Q: 'Return the employee ID, department name, and salary for all managers.'\n"
-        "Reasoning: Three columns explicitly listed: employee_id, department_name, salary.\n"
-        "expected_column_count: 3\n"
-        'column_descriptions: ["employee ID", "department name", "salary"]\n\n'
-        "Q: 'What percentage of games were won by the home team?'\n"
-        "Reasoning: Single computed ratio → one output column.\n"
-        "expected_column_count: 1\n"
-        'column_descriptions: ["win percentage"]\n\n'
-        "Q: 'For each department, list the department name and the number of employees.'\n"
-        "Reasoning: Per-group output with two values: name + count.\n"
-        "expected_column_count: 2\n"
-        'column_descriptions: ["department name", "employee count"]\n\n'
-        "Q: 'Which player scored the most goals? Return the player name.'\n"
-        "Reasoning: Explicitly asks for name only; goals used for ordering.\n"
-        "expected_column_count: 1\n"
-        'column_descriptions: ["player name"]\n\n'
-        "Q: 'What is the name and age of the oldest active user?'\n"
-        "Reasoning: Two attributes requested: name AND age.\n"
-        "expected_column_count: 2\n"
-        'column_descriptions: ["user name", "age"]\n\n'
-        "Q: 'Is there any student with a GPA above 3.9?'\n"
-        "Reasoning: Yes/no question → single boolean or count output.\n"
-        "expected_column_count: 1\n"
-        'column_descriptions: ["existence flag"]\n\n'
-        "SPECIAL CASES (use confidence 'low' to skip the test):\n"
-        "  'Show all information about X' / 'Show all details of X' / 'Show all fields of X'\n"
-        "    → confidence: 'low' (column count is undefined — skip the test).\n"
-        "  'For each X, show [something]' → count only the output items after 'show';\n"
-        "    X itself is NOT an output column unless explicitly named in the SELECT output.\n"
-        "    Example: 'For each department, show the number of employees' → 1 (just the count).\n"
-        "    Example: 'For each department, show the department name and employee count' → 2.\n"
-        "  'What is the X and Y for each Z?' → 2 (X and Y only; Z is the grouping key, not output).\n"
-        "  Questions with vague wording like 'relevant info', 'necessary details', 'key data'\n"
-        "    → confidence: 'low' (skip the test).\n\n"
-        "Set confidence:\n"
-        "  'high'   — the question explicitly lists every output column "
-        "(e.g. 'List the name and GPA').\n"
-        "  'medium' — you are confident in the count but wording is somewhat implicit "
-        "(e.g. 'What is the school name...').\n"
-        "  'low'    — the question is genuinely ambiguous about which columns belong in "
-        "SELECT; the column_alignment test will be SKIPPED for this question.\n\n"
-        "Now analyze the given question and evidence, then call column_alignment_spec "
-        "with your step-by-step reasoning, confidence, the final expected_column_count, "
-        "and a column_descriptions list with one short semantic label per column."
+        "- Only count SELECT output columns. "
+        "Ignore columns used only in WHERE / ORDER BY / JOIN.\n"
+        "- 'Show all details / everything about X' → confidence: low (column count undefined).\n\n"
+        "Call column_alignment_spec with your reasoning, confidence, and expected_column_count."
     ),
     cache=True,
 )

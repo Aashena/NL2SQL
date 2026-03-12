@@ -350,7 +350,8 @@ class QueryFixer:
             verif_specs = await self._verifier.generate_plan(
                 question=question,
                 evidence=evidence or "",
-                schema=schemas.s2_ddl,
+                s1_ddl=schemas.s1_ddl,
+                s2_ddl=schemas.s2_ddl,
             )
             self.last_verif_specs = verif_specs
             if verif_specs:

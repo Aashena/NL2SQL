@@ -130,7 +130,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         verifier = QueryVerifier()
 
         # Once per question (runs three LLM calls concurrently):
-        specs = await verifier.generate_plan(question, evidence, schema)
+        specs = await verifier.generate_plan(question, evidence, s1_ddl=s1_ddl, s2_ddl=s2_ddl)
 
         # Per candidate, per fix iteration:
         eval_result = await verifier.evaluate_candidate(
@@ -159,15 +159,12 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         """
         q = sanitize_prompt_text(question)
         ev = sanitize_prompt_text(evidence or "None")
-        # TODO: schema is truncated at 3000 chars which can cut mid-table-definition,
-        # causing the LLM to hallucinate table/column names not present in the schema.
-        # Future fix: pass only the most relevant tables (e.g. top-K by BM25 relevance).
-        schema_abbrev = sanitize_prompt_text(schema[:3000])
+        schema_s2 = sanitize_prompt_text(schema)
 
         user_msg = (
             f"Question: {q}\n"
             f"Evidence: {ev}\n\n"
-            f"Database Schema:\n{schema_abbrev}\n\n"
+            f"Database Schema:\n{schema_s2}\n\n"
             "Generate the grain verification test for this question. "
             "Use ONLY table and column names from the Database Schema above "
             "in your verification_sql_upper. Call grain_verification now."
@@ -233,12 +230,12 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         """
         q = sanitize_prompt_text(question)
         ev = sanitize_prompt_text(evidence or "None")
-        schema_abbrev = sanitize_prompt_text(schema[:3000])
+        schema_s2 = sanitize_prompt_text(schema)
 
         user_msg = (
             f"Question: {q}\n"
             f"Evidence: {ev}\n\n"
-            f"Database Schema:\n{schema_abbrev}\n\n"
+            f"Database Schema:\n{schema_s2}\n\n"
             "Generate the optional verification tests for this question."
         )
 
@@ -255,47 +252,91 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             )
             if not response.tool_inputs:
                 return []
-            # New flat schema: each test type is a top-level key in the response dict.
-            # Presence of a key = test applies; absence = test not applicable.
+            # Flat schema: all 6 *_applicable booleans are always present (required).
+            # Data fields are prefixed (e.g., null_check_columns) and only populated
+            # when the corresponding *_applicable flag is true.
             raw = response.tool_inputs[0]
             specs: list[VerificationTestSpec] = []
-            for test_type in ("null", "duplicate", "ordering", "scale", "boundary", "symmetry"):
-                sub = raw.get(test_type)
-                if not isinstance(sub, dict):
-                    continue
-                # Post-parse validation: discard incomplete specs rather than silently
-                # accepting them with empty/missing required fields.
-                if test_type == "null" and not sub.get("check_columns"):
-                    logger.warning("Discarding null test spec — missing required check_columns")
-                    continue
-                if test_type == "duplicate" and not sub.get("verification_sql"):
-                    logger.warning("Discarding duplicate test spec — missing required verification_sql")
-                    continue
-                if test_type == "ordering" and not sub.get("order_by_column"):
-                    logger.warning("Discarding ordering test spec — missing required order_by_column")
-                    continue
-                if test_type == "scale" and (sub.get("numeric_min") is None or sub.get("numeric_max") is None):
-                    logger.warning("Discarding scale test spec — missing required numeric_min or numeric_max")
-                    continue
-                if test_type == "boundary" and not (sub.get("boundary_description") and sub.get("expected_outcome")):
-                    logger.warning("Discarding boundary test spec — missing required boundary_description or expected_outcome")
-                    continue
-                if test_type == "symmetry" and not sub.get("verification_sql"):
-                    logger.warning("Discarding symmetry test spec — missing required verification_sql")
-                    continue
-                try:
-                    t = {"test_type": test_type, **sub}
-                    # The schema uses "boundary_description" (Gemini rejects "description"
-                    # as a property name — it is a reserved keyword in its schema format).
-                    # VerificationTestSpec also uses boundary_description, so no aliasing needed.
-                    # As a safety net: if the model returns the old "description" key, map it.
-                    if "description" in t and "boundary_description" not in t:
-                        t["boundary_description"] = t.pop("description")
-                    elif "description" in t:
-                        t.pop("description")  # boundary_description already present; drop duplicate
-                    specs.append(VerificationTestSpec(**t))
-                except Exception as e:
-                    logger.warning("Failed to parse %r test spec: %s", test_type, e)
+
+            # null test
+            if raw.get("null_applicable"):
+                null_cols = raw.get("null_check_columns")
+                if null_cols:
+                    specs.append(VerificationTestSpec(
+                        test_type="null",
+                        check_columns=null_cols,
+                        fix_hint=raw.get("null_fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("null_applicable=true but null_check_columns missing — skipping")
+
+            # duplicate test
+            if raw.get("duplicate_applicable"):
+                dup_sql = raw.get("duplicate_verification_sql")
+                if dup_sql:
+                    specs.append(VerificationTestSpec(
+                        test_type="duplicate",
+                        verification_sql=dup_sql,
+                        fix_hint=raw.get("duplicate_fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("duplicate_applicable=true but duplicate_verification_sql missing — skipping")
+
+            # ordering test
+            if raw.get("ordering_applicable"):
+                ord_col = raw.get("ordering_order_by_column")
+                if ord_col:
+                    specs.append(VerificationTestSpec(
+                        test_type="ordering",
+                        required_sql_keywords=raw.get("ordering_required_sql_keywords") or ["ORDER BY"],
+                        order_by_column=ord_col,
+                        order_by_direction=raw.get("ordering_order_by_direction"),
+                        order_limit=raw.get("ordering_order_limit"),
+                        fix_hint=raw.get("ordering_fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("ordering_applicable=true but ordering_order_by_column missing — skipping")
+
+            # scale test
+            if raw.get("scale_applicable"):
+                s_min = raw.get("scale_numeric_min")
+                s_max = raw.get("scale_numeric_max")
+                if s_min is not None and s_max is not None:
+                    specs.append(VerificationTestSpec(
+                        test_type="scale",
+                        numeric_min=s_min,
+                        numeric_max=s_max,
+                        fix_hint=raw.get("scale_fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("scale_applicable=true but scale_numeric_min/max missing — skipping")
+
+            # boundary test
+            if raw.get("boundary_applicable"):
+                b_desc = raw.get("boundary_boundary_description")
+                b_outcome = raw.get("boundary_expected_outcome")
+                if b_desc and b_outcome:
+                    specs.append(VerificationTestSpec(
+                        test_type="boundary",
+                        boundary_description=b_desc,
+                        expected_outcome=b_outcome,
+                        fix_hint=raw.get("boundary_fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("boundary_applicable=true but boundary_boundary_description/expected_outcome missing — skipping")
+
+            # symmetry test
+            if raw.get("symmetry_applicable"):
+                sym_sql = raw.get("symmetry_verification_sql")
+                if sym_sql:
+                    specs.append(VerificationTestSpec(
+                        test_type="symmetry",
+                        verification_sql=sym_sql,
+                        fix_hint=raw.get("symmetry_fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("symmetry_applicable=true but symmetry_verification_sql missing — skipping")
+
             return specs
         except LLMMalformedToolError as exc:
             logger.warning("Optional tests MALFORMED_FUNCTION_CALL: %s — returning empty", exc)
@@ -311,30 +352,27 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         self,
         question: str,
         evidence: str,
-        schema: str,
     ) -> VerificationTestSpec:
         """
         Dedicated LLM call (model_fast) that reasons about the expected number of
         SELECT columns for this question.
 
         Returns a VerificationTestSpec with test_type='column_alignment'.
-        Never raises — falls back to expected_column_count=1 on any error.
+        Never raises — falls back to expected_column_count=None on any error.
         """
         q = sanitize_prompt_text(question)
         ev = sanitize_prompt_text(evidence or "None")
-        schema_abbrev = sanitize_prompt_text(schema[:2000])
 
         user_msg = (
             f"Question: {q}\n"
-            f"Evidence: {ev}\n\n"
-            f"Database Schema (abbreviated):\n{schema_abbrev}\n\n"
+            f"Domain context (not output columns): {ev}\n\n"
             "How many SELECT columns must a correct SQL answer to this question produce?"
         )
 
         count: Optional[int] = None
         reasoning = "Default fallback"
         column_descriptions: list[str] = []
-        confidence: Optional[str] = "medium"
+        confidence: Optional[str] = "low"  # safe fallback: skip on any error
         try:
             client = get_client()
             response = await client.generate(
@@ -364,11 +402,11 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
                     column_descriptions = raw_descs
                 elif isinstance(raw_descs, list) and raw_descs:
                     logger.warning(
-                        "column_descriptions length %d != expected_column_count %d — truncating",
+                        "column_descriptions length %d != expected_column_count %d — discarding",
                         len(raw_descs),
                         count,
                     )
-                    column_descriptions = raw_descs[:count]
+                    column_descriptions = []  # mismatch means descriptions are unreliable
                 else:
                     column_descriptions = []
             else:
@@ -402,21 +440,25 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         self,
         question: str,
         evidence: str,
-        schema: str,
+        s1_ddl: str,
+        s2_ddl: str,
     ) -> list[VerificationTestSpec]:
         """
         Generate all applicable verification tests for this question.
 
         Runs three LLM calls concurrently via asyncio.gather():
-          1. _generate_grain_spec()       — model_fast: grain test only
-          2. _generate_optional_tests()   — model_powerful: null/duplicate/ordering/scale/boundary/symmetry
-          3. _generate_column_alignment_spec() — model_fast: dedicated column count
+          1. _generate_grain_spec()       — model_fast: grain test only (uses s2_ddl)
+          2. _generate_optional_tests()   — model_powerful: null/duplicate/ordering/scale/boundary/symmetry (uses s2_ddl)
+          3. _generate_column_alignment_spec() — model_fast: dedicated column count (question only)
+
+        s1_ddl and s2_ddl are the schema-linked subsets from Op 6; no character
+        truncation is applied — the linked schemas are already compact and question-specific.
 
         Returns specs ordered: grain first, column_alignment second, then optional tests.
         """
-        grain_task = self._generate_grain_spec(question, evidence, schema)
-        optional_task = self._generate_optional_tests(question, evidence, schema)
-        col_task = self._generate_column_alignment_spec(question, evidence, schema)
+        grain_task = self._generate_grain_spec(question, evidence, s2_ddl)
+        optional_task = self._generate_optional_tests(question, evidence, s2_ddl)
+        col_task = self._generate_column_alignment_spec(question, evidence)
 
         results = await asyncio.gather(grain_task, optional_task, col_task, return_exceptions=True)
         grain_spec, optional_specs, col_spec = results[0], results[1], results[2]
@@ -436,7 +478,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             col_spec = VerificationTestSpec(
                 test_type="column_alignment",
                 expected_column_count=None,
-                column_alignment_confidence="medium",
+                column_alignment_confidence="low",  # skip on exception
             )
 
         return [grain_spec, col_spec, *optional_specs]

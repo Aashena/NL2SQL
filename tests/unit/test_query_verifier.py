@@ -123,7 +123,8 @@ async def test_generate_plan_returns_structured_tests():
         specs = await verifier.generate_plan(
             question="Who are the top 5 students by GPA?",
             evidence="",
-            schema="CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT, gpa REAL);",
+            s1_ddl="CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT, gpa REAL);",
+            s2_ddl="CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT, gpa REAL);",
         )
 
     # Expected order: grain → column_alignment → ordering
@@ -150,7 +151,8 @@ async def test_generate_plan_returns_default_on_llm_error():
         specs = await verifier.generate_plan(
             question="How many students are there?",
             evidence="",
-            schema="CREATE TABLE students (id INTEGER PRIMARY KEY);",
+            s1_ddl="CREATE TABLE students (id INTEGER PRIMARY KEY);",
+            s2_ddl="CREATE TABLE students (id INTEGER PRIMARY KEY);",
         )
 
     assert len(specs) == 2
@@ -185,7 +187,6 @@ async def test_generate_column_alignment_spec_scalar():
         spec = await verifier._generate_column_alignment_spec(
             question="How many students are enrolled in the club?",
             evidence="",
-            schema="CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT);",
         )
 
     assert spec.test_type == "column_alignment"
@@ -219,7 +220,6 @@ async def test_generate_column_alignment_spec_two_col():
         spec = await verifier._generate_column_alignment_spec(
             question="List the name and GPA of each student who made the honor roll.",
             evidence="",
-            schema="CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT, gpa REAL);",
         )
 
     assert spec.test_type == "column_alignment"
@@ -242,7 +242,6 @@ async def test_generate_column_alignment_spec_llm_failure():
         spec = await verifier._generate_column_alignment_spec(
             question="How many schools have an average score above 400?",
             evidence="",
-            schema="CREATE TABLE schools (id INTEGER PRIMARY KEY, name TEXT);",
         )
 
     assert spec.test_type == "column_alignment"
@@ -256,7 +255,7 @@ async def test_generate_column_alignment_spec_llm_failure():
 
 @pytest.mark.asyncio
 async def test_generate_column_alignment_spec_mismatched_descriptions():
-    """column_descriptions with wrong length → truncated to count (not discarded)."""
+    """column_descriptions with wrong length → discarded entirely to avoid misleading fix hints."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(
         return_value=LLMResponse(
@@ -276,12 +275,11 @@ async def test_generate_column_alignment_spec_mismatched_descriptions():
         spec = await verifier._generate_column_alignment_spec(
             question="How many schools have an average score above 400?",
             evidence="",
-            schema="CREATE TABLE schools (id INTEGER PRIMARY KEY, name TEXT);",
         )
 
     assert spec.expected_column_count == 1
-    # Partial descriptions are now kept (truncated to count) rather than discarded
-    assert spec.column_descriptions == ["col1"]
+    # Mismatched descriptions are discarded (not truncated) to avoid misleading fix hints
+    assert spec.column_descriptions == []
 
 
 # ---------------------------------------------------------------------------
@@ -1562,3 +1560,227 @@ def test_extract_limit_from_question(question, expected_n):
 ])
 def test_derive_direction_from_question(question, expected_dir):
     assert _derive_direction_from_question(question) == expected_dir
+
+
+# ---------------------------------------------------------------------------
+# Tests for flat *_applicable schema in _generate_optional_tests()
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_generate_optional_tests_flat_schema_no_tests():
+    """All applicable flags false → empty specs list."""
+    mock_client = AsyncMock()
+    mock_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            tool_inputs=[{
+                "null_applicable": False,
+                "duplicate_applicable": False,
+                "ordering_applicable": False,
+                "scale_applicable": False,
+                "boundary_applicable": False,
+                "symmetry_applicable": False,
+            }],
+            text=None,
+            input_tokens=50,
+            output_tokens=20,
+        )
+    )
+    verifier = QueryVerifier()
+    with patch("src.verification.query_verifier.get_client", return_value=mock_client):
+        specs = await verifier._generate_optional_tests(
+            question="How many students are enrolled?",
+            evidence="",
+            schema="CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT);",
+        )
+    assert specs == []
+
+
+@pytest.mark.asyncio
+async def test_generate_optional_tests_flat_schema_null_only():
+    """null_applicable=true with data → one null spec; others false → ignored."""
+    mock_client = AsyncMock()
+    mock_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            tool_inputs=[{
+                "null_applicable": True,
+                "duplicate_applicable": False,
+                "ordering_applicable": False,
+                "scale_applicable": False,
+                "boundary_applicable": False,
+                "symmetry_applicable": False,
+                "null_check_columns": ["name", "email"],
+                "null_fix_hint": "Ensure non-NULL name and email.",
+            }],
+            text=None,
+            input_tokens=50,
+            output_tokens=30,
+        )
+    )
+    verifier = QueryVerifier()
+    with patch("src.verification.query_verifier.get_client", return_value=mock_client):
+        specs = await verifier._generate_optional_tests(
+            question="List the name and email of every librarian.",
+            evidence="",
+            schema="CREATE TABLE librarians (id INTEGER, name TEXT, email TEXT);",
+        )
+    assert len(specs) == 1
+    assert specs[0].test_type == "null"
+    assert specs[0].check_columns == ["name", "email"]
+    assert "email" in specs[0].fix_hint
+
+
+@pytest.mark.asyncio
+async def test_generate_optional_tests_flat_schema_ordering():
+    """ordering_applicable=true → ordering spec with prefixed fields parsed correctly."""
+    mock_client = AsyncMock()
+    mock_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            tool_inputs=[{
+                "null_applicable": False,
+                "duplicate_applicable": False,
+                "ordering_applicable": True,
+                "scale_applicable": False,
+                "boundary_applicable": False,
+                "symmetry_applicable": False,
+                "ordering_required_sql_keywords": ["ORDER BY", "LIMIT"],
+                "ordering_order_by_column": "total_sales",
+                "ordering_order_by_direction": "DESC",
+                "ordering_order_limit": 3,
+                "ordering_fix_hint": "Add ORDER BY total_sales DESC LIMIT 3.",
+            }],
+            text=None,
+            input_tokens=50,
+            output_tokens=40,
+        )
+    )
+    verifier = QueryVerifier()
+    with patch("src.verification.query_verifier.get_client", return_value=mock_client):
+        specs = await verifier._generate_optional_tests(
+            question="What are the top 3 best-selling products?",
+            evidence="",
+            schema="CREATE TABLE products (id INTEGER, name TEXT, total_sales INTEGER);",
+        )
+    assert len(specs) == 1
+    s = specs[0]
+    assert s.test_type == "ordering"
+    assert s.required_sql_keywords == ["ORDER BY", "LIMIT"]
+    assert s.order_by_column == "total_sales"
+    assert s.order_by_direction == "DESC"
+    assert s.order_limit == 3
+
+
+@pytest.mark.asyncio
+async def test_generate_optional_tests_flat_schema_multiple_applicable():
+    """null + duplicate + ordering all true → three specs, no cross-contamination."""
+    mock_client = AsyncMock()
+    mock_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            tool_inputs=[{
+                "null_applicable": True,
+                "duplicate_applicable": True,
+                "ordering_applicable": True,
+                "scale_applicable": False,
+                "boundary_applicable": False,
+                "symmetry_applicable": False,
+                "null_check_columns": ["name"],
+                "null_fix_hint": "Check name column.",
+                "duplicate_verification_sql": "SELECT COUNT(DISTINCT id) FROM customers",
+                "duplicate_fix_hint": "Add DISTINCT.",
+                "ordering_required_sql_keywords": ["ORDER BY"],
+                "ordering_order_by_column": "score",
+                "ordering_order_by_direction": "DESC",
+                "ordering_fix_hint": "Add ORDER BY score DESC.",
+            }],
+            text=None,
+            input_tokens=60,
+            output_tokens=60,
+        )
+    )
+    verifier = QueryVerifier()
+    with patch("src.verification.query_verifier.get_client", return_value=mock_client):
+        specs = await verifier._generate_optional_tests(
+            question="List the top customers who placed orders, show their name.",
+            evidence="",
+            schema="CREATE TABLE customers (id INTEGER, name TEXT); CREATE TABLE orders (id INTEGER, customer_id INTEGER);",
+        )
+    assert len(specs) == 3
+    types = [s.test_type for s in specs]
+    assert "null" in types
+    assert "duplicate" in types
+    assert "ordering" in types
+    # No cross-contamination: duplicate spec uses duplicate_verification_sql
+    dup = next(s for s in specs if s.test_type == "duplicate")
+    assert dup.verification_sql == "SELECT COUNT(DISTINCT id) FROM customers"
+
+
+@pytest.mark.asyncio
+async def test_generate_optional_tests_flat_schema_applicable_but_missing_data():
+    """applicable=true but required data field missing → spec skipped with warning."""
+    mock_client = AsyncMock()
+    mock_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            tool_inputs=[{
+                "null_applicable": True,
+                "duplicate_applicable": False,
+                "ordering_applicable": False,
+                "scale_applicable": False,
+                "boundary_applicable": False,
+                "symmetry_applicable": False,
+                # null_check_columns intentionally absent
+                "null_fix_hint": "Check columns.",
+            }],
+            text=None,
+            input_tokens=50,
+            output_tokens=20,
+        )
+    )
+    verifier = QueryVerifier()
+    with patch("src.verification.query_verifier.get_client", return_value=mock_client):
+        specs = await verifier._generate_optional_tests(
+            question="List librarian emails.",
+            evidence="",
+            schema="CREATE TABLE librarians (id INTEGER, email TEXT);",
+        )
+    # null_check_columns missing → spec discarded
+    assert specs == []
+
+
+@pytest.mark.asyncio
+async def test_generate_optional_tests_flat_schema_scale_and_boundary():
+    """scale and boundary tests parsed from flat prefixed fields."""
+    mock_client = AsyncMock()
+    mock_client.generate = AsyncMock(
+        return_value=LLMResponse(
+            tool_inputs=[{
+                "null_applicable": False,
+                "duplicate_applicable": False,
+                "ordering_applicable": False,
+                "scale_applicable": True,
+                "boundary_applicable": True,
+                "symmetry_applicable": False,
+                "scale_numeric_min": 0,
+                "scale_numeric_max": 100,
+                "scale_fix_hint": "Result must be 0–100.",
+                "boundary_boundary_description": "Q1 2022 (Jan 1 – Mar 31)",
+                "boundary_expected_outcome": "WHERE date BETWEEN 2022-01-01 AND 2022-03-31",
+                "boundary_fix_hint": "Add date filter.",
+            }],
+            text=None,
+            input_tokens=50,
+            output_tokens=50,
+        )
+    )
+    verifier = QueryVerifier()
+    with patch("src.verification.query_verifier.get_client", return_value=mock_client):
+        specs = await verifier._generate_optional_tests(
+            question="What percentage of prescriptions in Q1 2022 were for antibiotics?",
+            evidence="",
+            schema="CREATE TABLE prescriptions (id INTEGER, date TEXT, type TEXT);",
+        )
+    assert len(specs) == 2
+    scale = next(s for s in specs if s.test_type == "scale")
+    assert scale.numeric_min == 0
+    assert scale.numeric_max == 100
+    boundary = next(s for s in specs if s.test_type == "boundary")
+    assert boundary.boundary_description == "Q1 2022 (Jan 1 – Mar 31)"
+    assert "2022-01-01" in boundary.expected_outcome
