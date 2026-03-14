@@ -180,6 +180,30 @@ class _GrainPhaseResult:
 
 
 # ---------------------------------------------------------------------------
+# Exec phase result (internal transport from Phase E to Phase G)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _ExecPhaseResult:
+    """Per-candidate result from the executability pre-fix phase (Phase E).
+
+    discarded: True when the candidate could not be made executable after
+               all fix attempts.  fix_candidates() excludes discarded candidates
+               from Phase G/O and from the final returned list.
+    sql:            Final SQL after Phase E (may differ from candidate.sql).
+    exec_result:    Final execution result after Phase E.
+    fix_iterations: Number of exec-fix attempts consumed; carries forward into
+                    Phase G/O for the confidence penalty.
+    iter_trace:     Phase E trace entries (populated only when trace=True).
+    """
+    discarded: bool
+    sql: str
+    exec_result: ExecutionResult
+    fix_iterations: int
+    iter_trace: list[dict]
+
+
+# ---------------------------------------------------------------------------
 # Confidence scoring helpers
 # ---------------------------------------------------------------------------
 
@@ -346,16 +370,20 @@ class QueryFixer:
     ) -> list[FixedCandidate]:
         """Execute + verify + fix all candidates; return scored results.
 
-        Two-phase architecture:
+        Three-phase architecture:
+
+        Phase E (executability pre-fix, per-candidate):
+          8.2E — Fix candidates that initially fail or return empty results.
+                 Discard those that remain broken; only survivors continue.
 
         Phase G (grain, per-question then per-candidate):
           8.1 — Generate grain spec (one LLM call).
           8.2 — Execute all candidates (initial pass).
-          8.3 — Run grain pre-fix for all candidates concurrently.
+          8.3 — Run grain pre-fix for all surviving candidates concurrently.
 
         Phase O (optional tests, per-question then per-candidate):
           8.4 — Generate optional verification specs (one LLM call, AFTER grain fix).
-          8.5 — Run optional fix loop for all candidates concurrently.
+          8.5 — Run optional fix loop for all surviving candidates concurrently.
           8.6 — Normalize confidence scores.
 
         The optional spec generation (8.4) intentionally runs AFTER all candidates'
@@ -378,8 +406,9 @@ class QueryFixer:
 
         Returns
         -------
-        list[FixedCandidate] — one per input candidate, with confidence scores
-        normalized across the pool.
+        list[FixedCandidate] — one per *surviving* candidate (candidates that
+        could not be made executable by Phase E are discarded and absent from
+        this list), with confidence scores normalized across the pool.
         """
         self.last_verif_specs = []
 
@@ -412,18 +441,62 @@ class QueryFixer:
             result = execute_sql(db_path, cand.sql)
             initial_results.append((cand, result))
 
-        # Step 8.3: Grain pre-fix for all candidates concurrently.
+        # ------------------------------------------------------------------
+        # Phase E — Executability pre-fix
+        # ------------------------------------------------------------------
+
+        # Step 8.2E: Attempt to fix candidates that initially failed or returned
+        # empty results.  Candidates that remain broken are discarded entirely.
+        exec_phase_tasks = [
+            self._run_exec_fix_phase(
+                candidate=cand,
+                initial_result=result,
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                db_path=db_path,
+                cell_matches=cell_matches,
+            )
+            for cand, result in initial_results
+        ]
+        exec_phase_outputs: list[_ExecPhaseResult] = list(
+            await asyncio.gather(*exec_phase_tasks)
+        )
+
+        # Build the surviving list (pairs of original candidate + Phase E output).
+        surviving: list[tuple[SQLCandidate, _ExecPhaseResult]] = [
+            (cand, exec_out)
+            for (cand, _), exec_out in zip(initial_results, exec_phase_outputs)
+            if not exec_out.discarded
+        ]
+
+        discarded_count = len(initial_results) - len(surviving)
+        if discarded_count:
+            logger.info(
+                "Phase E discarded %d/%d candidate(s) that could not be made executable.",
+                discarded_count,
+                len(initial_results),
+            )
+
+        if not surviving:
+            self.last_verif_specs = [grain_spec] if grain_spec else []
+            return []
+
+        # Step 8.3: Grain pre-fix for all surviving candidates concurrently.
         grain_phase_tasks = [
             self._run_grain_phase(
                 candidate=cand,
-                initial_result=result,
+                initial_result=exec_out.exec_result,
                 grain_spec=grain_spec,
                 question=question,
                 evidence=evidence,
                 schemas=schemas,
                 db_path=db_path,
+                initial_sql=exec_out.sql,
+                phase_e_fix_iterations=exec_out.fix_iterations,
+                phase_e_iter_trace=exec_out.iter_trace,
             )
-            for cand, result in initial_results
+            for cand, exec_out in surviving
         ]
         grain_phase_outputs: list[_GrainPhaseResult] = list(
             await asyncio.gather(*grain_phase_tasks)
@@ -456,7 +529,7 @@ class QueryFixer:
             ([grain_spec] if grain_spec else []) + optional_specs
         )
 
-        # Step 8.5: Optional fix loop for all candidates concurrently.
+        # Step 8.5: Optional fix loop for all surviving candidates concurrently.
         optional_phase_tasks = [
             self._run_optional_phase(
                 candidate=cand,
@@ -468,7 +541,7 @@ class QueryFixer:
                 db_path=db_path,
                 cell_matches=cell_matches,
             )
-            for (cand, _), grain_out in zip(initial_results, grain_phase_outputs)
+            for (cand, _), grain_out in zip(surviving, grain_phase_outputs)
         ]
         fixed_candidates: list[FixedCandidate] = list(
             await asyncio.gather(*optional_phase_tasks)
@@ -476,6 +549,129 @@ class QueryFixer:
 
         # Step 8.6: Normalize confidence scores.
         return _normalize_confidence(fixed_candidates)
+
+    async def _run_exec_fix_phase(
+        self,
+        candidate: SQLCandidate,
+        initial_result: ExecutionResult,
+        question: str,
+        evidence: str,
+        schemas: "LinkedSchemas",
+        db_path: str,
+        cell_matches: list,
+    ) -> "_ExecPhaseResult":
+        """Phase E: attempt to fix a candidate that failed to execute or returned empty.
+
+        Called for every candidate concurrently (step 8.2E of fix_candidates).
+
+        For candidates that are already executable and non-empty this is a no-op
+        (returns immediately, no LLM call).  For broken/empty candidates it runs up
+        to _BETA exec-focused fix attempts.  If the candidate is still broken after
+        all attempts it is marked discarded=True; the caller will exclude it from
+        Phase G and Phase O and will not include it in the final returned list.
+
+        Fix iterations consumed here carry forward through Phase G and Phase O so
+        that the confidence penalty in _raw_confidence() reflects total fixing effort.
+        """
+        # Fast path: candidate already executes with non-empty results — nothing to do.
+        if initial_result.success and not initial_result.is_empty:
+            return _ExecPhaseResult(
+                discarded=False,
+                sql=candidate.sql,
+                exec_result=initial_result,
+                fix_iterations=0,
+                iter_trace=[],
+            )
+
+        current_sql = candidate.sql
+        current_result = initial_result
+        fix_iterations = 0
+        iter_trace: list[dict] = []
+
+        for iteration in range(_BETA):
+            if current_result.success and not current_result.is_empty:
+                break
+
+            category = _categorize_error(current_result.error, current_result.is_empty)
+            instruction = _error_instruction(category, current_result.error)
+
+            fix_prompt = self._build_fix_prompt(
+                sql=current_sql,
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                cell_matches=cell_matches,
+                exec_issues=[instruction],
+                verif_eval=None,
+                verif_specs=[],
+                exec_result=current_result,
+            )
+
+            try:
+                client = get_client()
+                response = await client.generate(
+                    model=settings.model_fast,
+                    system=[
+                        CacheableText(
+                            text="You are an expert SQL debugger.", cache=False
+                        )
+                    ],
+                    messages=[{"role": "user", "content": fix_prompt}],
+                    tools=[],
+                    temperature=0.0,
+                    max_tokens=1000,
+                )
+                fixed_sql_raw = response.text or ""
+                fixed_sql = clean_sql(fixed_sql_raw)
+            except LLMError as exc:
+                logger.warning(
+                    "Phase E fix iteration %d failed for candidate %r: %s",
+                    iteration + 1,
+                    candidate.generator_id,
+                    exc,
+                )
+                break
+
+            if not fixed_sql:
+                break
+
+            new_result = execute_sql(db_path, fixed_sql)
+            prev_sql = current_sql
+            fix_iterations += 1
+            current_sql = fixed_sql
+            current_result = new_result
+
+            if self._trace:
+                entry = _build_iter_entry(
+                    iteration=iteration,
+                    is_final_assessment=False,
+                    sql=current_sql,
+                    prev_sql=prev_sql,
+                    exec_result=current_result,
+                    verif_eval=None,
+                    exec_issues_sent=[instruction],
+                    verif_issues_sent=None,
+                    fix_triggered=True,
+                    fix_produced_different_sql=(current_sql != prev_sql),
+                )
+                entry["phase"] = "exec_fix"
+                iter_trace.append(entry)
+
+        discarded = not (current_result.success and not current_result.is_empty)
+        if discarded:
+            logger.debug(
+                "Phase E: candidate %r discarded after %d fix attempt(s) — still broken.",
+                candidate.generator_id,
+                fix_iterations,
+            )
+
+        return _ExecPhaseResult(
+            discarded=discarded,
+            sql=current_sql,
+            exec_result=current_result,
+            fix_iterations=fix_iterations,
+            iter_trace=iter_trace,
+        )
 
     async def _run_grain_phase(
         self,
@@ -486,20 +682,35 @@ class QueryFixer:
         evidence: str,
         schemas: "LinkedSchemas",
         db_path: str,
+        *,
+        initial_sql: Optional[str] = None,
+        phase_e_fix_iterations: int = 0,
+        phase_e_iter_trace: Optional[list[dict]] = None,
     ) -> "_GrainPhaseResult":
         """Run the grain pre-fix phase for a single candidate.
 
         Called for all candidates concurrently (step 8.3 of fix_candidates).
         Returns a _GrainPhaseResult with the (possibly updated) SQL, execution
         result, and grain evaluation details — ready for _run_optional_phase().
+
+        Parameters
+        ----------
+        initial_sql:
+            Override starting SQL (used when Phase E fixed the candidate's SQL).
+            Defaults to candidate.sql when not provided.
+        phase_e_fix_iterations:
+            Fix iterations consumed by Phase E; carried into the iteration count
+            for confidence scoring.
+        phase_e_iter_trace:
+            Trace entries from Phase E; prepended to this phase's trace list.
         """
-        current_sql = candidate.sql
+        current_sql = initial_sql if initial_sql is not None else candidate.sql
         current_result = initial_result
         grain_test_result: Optional[VerificationTestResult] = None
         grain_fix_applied = False
         grain_fix_resolved = False
-        fix_iterations = 0
-        iter_trace: list[dict] = []
+        fix_iterations = phase_e_fix_iterations
+        iter_trace: list[dict] = list(phase_e_iter_trace) if phase_e_iter_trace else []
 
         if grain_spec is not None and current_result.success and not current_result.is_empty:
             try:
@@ -531,12 +742,39 @@ class QueryFixer:
         if self._trace:
             iter_trace.append({
                 "phase": "grain",
-                "grain_status_before_fix": (
-                    grain_test_result.status if grain_test_result else "skipped"
+                # Execution state — matches Phase O exec_* fields
+                "exec_success": current_result.success,
+                "exec_is_empty": current_result.is_empty,
+                "exec_row_count": (
+                    len(current_result.rows) if current_result.rows is not None else None
                 ),
+                "exec_error": current_result.error,
+                # Verification results — same structure as Phase O verif_results
+                "verif_results": (
+                    [
+                        {
+                            "test_type": grain_test_result.test_type,
+                            "status": grain_test_result.status,
+                            "actual_outcome": grain_test_result.actual_outcome,
+                            "is_critical": grain_test_result.is_critical,
+                            "computed_upper_bound": grain_test_result.computed_upper_bound,
+                            "actual_row_count": grain_test_result.actual_row_count,
+                        }
+                    ]
+                    if grain_test_result is not None
+                    else []
+                ),
+                "verif_all_pass": (
+                    grain_test_result.status == "pass"
+                    if grain_test_result is not None
+                    else None  # None = grain was skipped (empty/failed exec)
+                ),
+                # Fix outcome
                 "grain_fix_applied": grain_fix_applied,
                 "grain_fix_resolved": grain_fix_resolved,
-                "grain_fixed_sql": current_sql if grain_fix_applied else None,
+                # SQL — truncated preview + full, matches Phase O
+                "sql": current_sql[:300] if current_sql else None,
+                "sql_full": current_sql,
             })
 
         return _GrainPhaseResult(

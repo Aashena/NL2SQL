@@ -45,6 +45,7 @@ from src.llm.base import (
     LLMResponse,
     ThinkingConfig,
     ToolParam,
+    _apply_response_schema,
 )
 
 logger = logging.getLogger(__name__)
@@ -266,6 +267,7 @@ class MLXClient(LLMClient):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         # Serialise all calls: the local MLX server is single-process and
         # cannot handle concurrent requests without 503 errors.
@@ -279,6 +281,7 @@ class MLXClient(LLMClient):
                 thinking=thinking,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                response_schema=response_schema,
             )
 
     async def _generate_single_locked(
@@ -292,6 +295,7 @@ class MLXClient(LLMClient):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         # CacheableText.cache hints are ignored; text content is still used.
         system_text = "\n\n".join(block.text for block in system)
@@ -313,6 +317,10 @@ class MLXClient(LLMClient):
         if system_text:
             full_messages.append({"role": "system", "content": system_text})
         full_messages.extend(messages)
+
+        # When response_schema is provided and no explicit tools are given, synthesise
+        # a ToolParam so the existing instructor/pydantic path handles it uniformly.
+        tools, tool_choice_name = _apply_response_schema(response_schema, tools, tool_choice_name)
 
         active_tool = _select_tool(tools, tool_choice_name)
 

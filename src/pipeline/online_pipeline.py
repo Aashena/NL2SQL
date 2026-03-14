@@ -390,11 +390,40 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
     )
 
     # -----------------------------------------------------------------------
+    # Filter: drop candidates that failed verification and could not be fixed
+    # -----------------------------------------------------------------------
+    _passed = [
+        c for c in fixed_candidates
+        if c.execution_result.success
+        and not c.execution_result.is_empty
+        and (c.verification_results is None or c.verification_results.all_pass)
+    ]
+    if _passed:
+        if len(_passed) < len(fixed_candidates):
+            logger.info(
+                "[%s] Op 8→9 filter: %d/%d candidates passed verification; "
+                "dropping %d that could not be fixed",
+                db_id,
+                len(_passed),
+                len(fixed_candidates),
+                len(fixed_candidates) - len(_passed),
+            )
+        candidates_for_selection = _passed
+    else:
+        logger.warning(
+            "[%s] Op 8→9 filter: no candidate passed verification — "
+            "passing all %d to selector as fallback",
+            db_id,
+            len(fixed_candidates),
+        )
+        candidates_for_selection = fixed_candidates
+
+    # -----------------------------------------------------------------------
     # Op 9: Adaptive Selection
     # -----------------------------------------------------------------------
     logger.info("[%s] Op 9: Selecting best SQL …", db_id)
     selection = await _adaptive_selector.select(
-        candidates=fixed_candidates,
+        candidates=candidates_for_selection,
         question=question,
         evidence=evidence,
         schemas=schemas,

@@ -25,6 +25,30 @@ class ToolParam:
     input_schema: dict[str, Any]  # JSON Schema object
 
 
+def _apply_response_schema(
+    response_schema: Optional[dict[str, Any]],
+    tools: list["ToolParam"],
+    tool_choice_name: Optional[str],
+) -> tuple[list["ToolParam"], Optional[str]]:
+    """Wrap response_schema as a single forced ToolParam when no tools are provided.
+
+    Used by Anthropic and MLX clients, which implement structured output via
+    tool calling.  Gemini has its own native JSON mode and does not call this.
+
+    Returns the (possibly updated) tools list and tool_choice_name.
+    """
+    if response_schema is not None and not tools:
+        return (
+            [ToolParam(
+                name="structured_output",
+                description="Respond with the JSON structure defined by the schema.",
+                input_schema=response_schema,
+            )],
+            "structured_output",
+        )
+    return tools, tool_choice_name
+
+
 @dataclass
 class CacheableText:
     """
@@ -84,6 +108,7 @@ class LLMClient(ABC):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         """
         Send a structured LLM request and return a normalized response.
@@ -100,7 +125,8 @@ class LLMClient(ABC):
         messages:
             Conversation turns in [{"role": "user"|"assistant", "content": "..."}] format.
         tools:
-            List of tool definitions the model may call.
+            List of tool definitions the model may call. Pass [] when using
+            response_schema (the two modes are mutually exclusive).
         tool_choice_name:
             If set, forces the model to call exactly this tool. If None, the model
             may call any tool or none (auto).
@@ -111,6 +137,13 @@ class LLMClient(ABC):
         temperature:
             Sampling temperature. Ignored when thinking is enabled on Anthropic
             (API forces temperature=1).
+        response_schema:
+            Optional JSON Schema dict. When provided, the provider uses native
+            structured-output / constrained-decoding mode instead of tool calling.
+            For Gemini: uses response_mime_type="application/json" (no MALFORMED
+            possible). For Anthropic: wraps the schema as a single tool (already
+            reliable). Result is always in response.tool_inputs[0]. Mutually
+            exclusive with tools — pass tools=[] when this is set.
 
         Raises
         ------
@@ -133,6 +166,7 @@ class LLMClient(ABC):
                     thinking=thinking,
                     max_tokens=max_tokens,
                     temperature=temperature,
+                    response_schema=response_schema,
                 )
             except LLMRateLimitError as exc:
                 last_exc = exc
@@ -169,6 +203,7 @@ class LLMClient(ABC):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         """Single-model generate call. Implemented by each provider."""
         ...

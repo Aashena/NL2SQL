@@ -2,30 +2,36 @@
 LLM tool schemas and system prompts for verification plan generation and
 column-alignment inference.
 
-Three tool definitions and their paired system prompts are defined here:
+Three definitions and their paired system prompts are defined here:
 
   _GRAIN_TOOL / _GRAIN_SYSTEM
       Used by _generate_grain_spec() to ask the LLM to produce the mandatory
       grain verification test (row-count upper bound) for a given NL question.
       verification_sql_upper is schema-level required.
+      Mode: tool calling (simple schema, model_fast — zero MALFORMED failures).
 
-  _OPTIONAL_TESTS_TOOL / _OPTIONAL_TESTS_SYSTEM
+  _OPTIONAL_TESTS_SCHEMA / _OPTIONAL_TESTS_SYSTEM
       Used by _generate_optional_tests() to ask the LLM for the applicable
-      optional tests (null, duplicate, ordering, scale, boundary, symmetry).
+      optional tests (null, duplicate, ordering, scale, boundary).
       Grain is excluded from this call entirely.
+      Mode: response_schema (Gemini JSON mode / constrained decoding) to
+      eliminate MALFORMED_FUNCTION_CALL on the complex nested schema.
 
   _COLUMN_ALIGNMENT_TOOL / _COLUMN_ALIGNMENT_SYSTEM
       Used by _generate_column_alignment_spec() to ask a fast model to
       reason about how many SELECT columns a correct answer must produce.
+      Mode: tool calling (simple schema, model_fast — zero MALFORMED failures).
 
 All system prompts are marked cacheable to reduce API costs when the same
 database schema is used across many questions.
 
 Backward-compat aliases at the bottom of this file map the old names
-(_PLAN_TOOL, _PLAN_SYSTEM) to the new optional-tests equivalents so that
+(_PLAN_SCHEMA, _PLAN_SYSTEM) to the new optional-tests equivalents so that
 existing test patches continue to work without modification.
 """
 from __future__ import annotations
+
+from typing import Any
 
 from src.llm import CacheableText
 from src.llm.base import ToolParam
@@ -140,277 +146,269 @@ _GRAIN_SYSTEM = CacheableText(
 )
 
 # ---------------------------------------------------------------------------
-# Optional tests tool — null / duplicate / ordering / scale / boundary / symmetry
+# Optional tests schema — null / duplicate / ordering / scale / boundary
+#
+# This is a plain JSON Schema dict, NOT a ToolParam.  It is passed to
+# generate() as response_schema= so the provider uses native structured-output
+# mode (Gemini constrained decoding / Anthropic tool wrapping).
+#
+# Schema structure: depth-2 nested objects — one per test type.
+# Each object has "applicable" as its only required field; all data fields
+# are optional and populated only when applicable=true.
 # ---------------------------------------------------------------------------
 
-_OPTIONAL_TESTS_TOOL = ToolParam(
-    name="verification_plan",
-    description=(
-        "Decide which optional tests apply to this question. "
-        "Set each *_applicable flag to true or false. "
-        "Populate the data fields only for tests where applicable=true. "
-        "Do NOT include a grain test — that is handled separately."
-    ),
-    input_schema={
-        "type": "object",
-        "properties": {
-            # ── applicable flags (always required) ─────────────────────────────
-            "null_applicable": {
-                "type": "boolean",
-                "description": (
-                    "true if the result must have non-NULL values in key columns "
-                    "(e.g., the query retrieves nullable attributes like email, address, "
-                    "or uses a LEFT JOIN whose right-side columns appear in SELECT)."
-                ),
+_OPTIONAL_TESTS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "null": {
+            "type": "object",
+            "description": (
+                "Null-check test: verify that key output columns are non-NULL. "
+                "Set applicable=true when the question retrieves nullable attributes "
+                "(contact info, descriptions, bios, URLs) or the query likely uses a LEFT JOIN."
+            ),
+            "properties": {
+                "applicable": {
+                    "type": "boolean",
+                    "description": "true if non-NULL columns must be verified.",
+                },
+                "check_columns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Output column names that must be non-NULL. Required when applicable=true.",
+                },
+                "fix_hint": {
+                    "type": "string",
+                    "description": "Concrete hint: which columns to check and why they may be NULL.",
+                },
             },
-            "duplicate_applicable": {
-                "type": "boolean",
-                "description": (
-                    "true if a JOIN could multiply rows beyond the expected distinct entity count "
-                    "(e.g., listing entities while joining a one-to-many related table)."
-                ),
-            },
-            "ordering_applicable": {
-                "type": "boolean",
-                "description": (
-                    "true if the question uses ranking or superlative language "
-                    "('top N', 'highest', 'lowest', 'best', 'worst', 'most', 'fewest', etc.)."
-                ),
-            },
-            "scale_applicable": {
-                "type": "boolean",
-                "description": (
-                    "true ONLY when the result has a tight, well-known numeric range "
-                    "(percentages 0–100, ratings 1–5, probabilities 0–1, ages 0–120). "
-                    "false for open-ended counts, sums, or averages without a fixed domain bound."
-                ),
-            },
-            "boundary_applicable": {
-                "type": "boolean",
-                "description": (
-                    "true ONLY when the question defines a specific bounded time window "
-                    "where an off-by-one boundary would change the answer "
-                    "(e.g., 'in Q1 2022', 'between March and June 2021'). "
-                    "false for simple year-equality filters ('in 2015') or open-ended ranges."
-                ),
-            },
-            "symmetry_applicable": {
-                "type": "boolean",
-                "description": (
-                    "true if the question asks for a total that should equal the sum "
-                    "of named sub-groups (e.g., 'total X broken down by category')."
-                ),
-            },
-            # ── null data (populate only when null_applicable=true) ─────────────
-            "null_check_columns": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": (
-                    "List of output column names that must be non-NULL. "
-                    "Required when null_applicable=true; omit otherwise."
-                ),
-            },
-            "null_fix_hint": {
-                "type": "string",
-                "description": "Concrete hint naming which columns to check and why they may be NULL.",
-            },
-            # ── duplicate data (populate only when duplicate_applicable=true) ────
-            "duplicate_verification_sql": {
-                "type": "string",
-                "description": (
-                    "A valid SQLite SELECT COUNT(DISTINCT ...) query returning "
-                    "the expected number of unique entities. "
-                    "Required when duplicate_applicable=true; omit otherwise."
-                ),
-            },
-            "duplicate_fix_hint": {"type": "string"},
-            # ── ordering data (populate only when ordering_applicable=true) ───────
-            "ordering_required_sql_keywords": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": (
-                    "Always at minimum [\"ORDER BY\"]. "
-                    "Add \"LIMIT\" for explicit counts ('top 5') or superlatives ('which X has the highest Y')."
-                ),
-            },
-            "ordering_order_by_column": {
-                "type": "string",
-                "description": (
-                    "The column or expression to sort by. "
-                    "Required when ordering_applicable=true; omit otherwise."
-                ),
-            },
-            "ordering_order_by_direction": {
-                "type": "string",
-                "enum": ["ASC", "DESC"],
-                "description": "'DESC' for highest/best/most/top; 'ASC' for lowest/worst/fewest/bottom.",
-            },
-            "ordering_order_limit": {
-                "type": "integer",
-                "description": (
-                    "Expected LIMIT value. Set to N for 'top N' / 'N highest'. "
-                    "Set to 1 for superlatives. Omit when listing all matching entities."
-                ),
-            },
-            "ordering_fix_hint": {"type": "string"},
-            # ── scale data (populate only when scale_applicable=true) ────────────
-            "scale_numeric_min": {
-                "type": "number",
-                "description": "Tight lower bound (e.g., 0 for percentages, 1 for 1–5 ratings).",
-            },
-            "scale_numeric_max": {
-                "type": "number",
-                "description": "Tight upper bound (e.g., 100 for percentages, 5 for 1–5 ratings).",
-            },
-            "scale_fix_hint": {"type": "string"},
-            # ── boundary data (populate only when boundary_applicable=true) ───────
-            "boundary_boundary_description": {
-                "type": "string",
-                "description": "The specific time window from the question (e.g., 'Q1 2022 (Jan 1 – Mar 31)').",
-            },
-            "boundary_expected_outcome": {
-                "type": "string",
-                "description": (
-                    "What a correct SQL date filter should look like "
-                    "(e.g., 'WHERE clause filters date BETWEEN 2022-01-01 AND 2022-03-31')."
-                ),
-            },
-            "boundary_fix_hint": {"type": "string"},
-            # ── symmetry data (populate only when symmetry_applicable=true) ───────
-            "symmetry_verification_sql": {
-                "type": "string",
-                "description": (
-                    "A valid SQLite query computing the grand total that sub-group sums must equal "
-                    "(e.g., SELECT SUM(amount) FROM loans)."
-                ),
-            },
-            "symmetry_fix_hint": {"type": "string"},
+            "required": ["applicable"],
         },
-        # All 6 applicable flags are required; data fields are optional
-        "required": [
-            "null_applicable",
-            "duplicate_applicable",
-            "ordering_applicable",
-            "scale_applicable",
-            "boundary_applicable",
-            "symmetry_applicable",
-        ],
+        "duplicate": {
+            "type": "object",
+            "description": (
+                "Duplicate-row test: verify the result has no duplicate rows caused by a JOIN. "
+                "Set applicable=true when the question lists entities (not aggregates) AND "
+                "the query joins a one-to-many related table."
+            ),
+            "properties": {
+                "applicable": {
+                    "type": "boolean",
+                    "description": "true if duplicate rows from a JOIN must be verified.",
+                },
+                "verification_sql": {
+                    "type": "string",
+                    "description": (
+                        "A valid SQLite SELECT COUNT(DISTINCT ...) query returning the "
+                        "expected number of unique entities. Required when applicable=true."
+                    ),
+                },
+                "fix_hint": {
+                    "type": "string",
+                    "description": "Concrete hint: e.g. 'Add DISTINCT or use EXISTS subquery'.",
+                },
+            },
+            "required": ["applicable"],
+        },
+        "ordering": {
+            "type": "object",
+            "description": (
+                "Ordering test: verify the result is correctly sorted. "
+                "Set applicable=true when the question uses ranking or superlative language "
+                "('top N', 'highest', 'lowest', 'best', 'worst', 'most', 'fewest', etc.)."
+            ),
+            "properties": {
+                "applicable": {
+                    "type": "boolean",
+                    "description": "true if ORDER BY (and possibly LIMIT) must be verified.",
+                },
+                "order_by_column": {
+                    "type": "string",
+                    "description": "Column or expression to sort by. Required when applicable=true.",
+                },
+                "order_by_direction": {
+                    "type": "string",
+                    "enum": ["ASC", "DESC"],
+                    "description": "'DESC' for highest/best/most/top; 'ASC' for lowest/worst/fewest/bottom.",
+                },
+                "order_limit": {
+                    "type": "integer",
+                    "description": (
+                        "Expected LIMIT value. Set to N for 'top N'. "
+                        "Set to 1 for superlatives ('which X has the highest Y'). "
+                        "Omit when listing all matching entities."
+                    ),
+                },
+                "required_sql_keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Always at minimum [\"ORDER BY\"]. "
+                        "Add \"LIMIT\" for explicit counts or superlatives."
+                    ),
+                },
+                "fix_hint": {
+                    "type": "string",
+                    "description": "Concrete hint: e.g. 'Add ORDER BY total_sales DESC LIMIT 3'.",
+                },
+            },
+            "required": ["applicable"],
+        },
+        "scale": {
+            "type": "object",
+            "description": (
+                "Scale test: verify numeric results fall within a tight, well-known range. "
+                "Set applicable=true ONLY for percentages (0–100), probabilities (0–1), "
+                "ratings on fixed scales (1–5, 0–10), or ages (0–120). "
+                "false for open-ended counts, sums, or averages."
+            ),
+            "properties": {
+                "applicable": {
+                    "type": "boolean",
+                    "description": "true if numeric results must be within a tight domain range.",
+                },
+                "numeric_min": {
+                    "type": "number",
+                    "description": "Tight lower bound (e.g. 0 for percentages, 1 for 1–5 ratings).",
+                },
+                "numeric_max": {
+                    "type": "number",
+                    "description": "Tight upper bound (e.g. 100 for percentages, 5 for 1–5 ratings).",
+                },
+                "fix_hint": {
+                    "type": "string",
+                    "description": "Concrete hint: e.g. 'Verify AVG(rating) is between 1 and 5'.",
+                },
+            },
+            "required": ["applicable"],
+        },
+        "boundary": {
+            "type": "object",
+            "description": (
+                "Boundary test: verify date/time filters use the correct boundary. "
+                "Set applicable=true ONLY when the question defines a specific bounded time window "
+                "where an off-by-one boundary would change the answer "
+                "(e.g. 'in Q1 2022', 'between March and June 2021'). "
+                "false for simple year-equality ('in 2015') or open-ended ranges ('after 2015')."
+            ),
+            "properties": {
+                "applicable": {
+                    "type": "boolean",
+                    "description": "true if a specific time-window boundary must be verified.",
+                },
+                "boundary_description": {
+                    "type": "string",
+                    "description": "The time window from the question (e.g. 'Q1 2022 (Jan 1 – Mar 31)').",
+                },
+                "expected_outcome": {
+                    "type": "string",
+                    "description": (
+                        "What a correct SQL date filter should look like "
+                        "(e.g. 'WHERE clause filters date BETWEEN 2022-01-01 AND 2022-03-31')."
+                    ),
+                },
+                "fix_hint": {
+                    "type": "string",
+                    "description": "Concrete hint: e.g. \"Add WHERE issue_date BETWEEN '2022-01-01' AND '2022-03-31'\".",
+                },
+            },
+            "required": ["applicable"],
+        },
     },
-)
+    "required": ["null", "duplicate", "ordering", "scale", "boundary"],
+}
 
 _OPTIONAL_TESTS_SYSTEM = CacheableText(
     text=(
         "You are an expert SQL quality analyst. Given a natural-language question "
         "and a database schema, decide which optional semantic verification tests apply.\n\n"
-        "Call verification_plan with ALL SIX *_applicable flags set to true or false. "
-        "Populate data fields only for the tests you mark true. "
+        "Return a JSON object with five keys: null, duplicate, ordering, scale, boundary. "
+        "Each key maps to an object with an 'applicable' boolean. "
+        "Populate data fields only for tests you mark applicable=true. "
         "Do NOT include a grain test — that is handled separately.\n\n"
         "━━━ RESPONSE FORMAT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "ALWAYS set all six flags. Set a flag to true only when the listed signals are present.\n"
-        "Populate data fields (e.g., null_check_columns) only when the corresponding flag is true.\n\n"
-        "Single-test example (only null applies — question asks for nullable attributes):\n"
-        "  null_applicable: true\n"
-        "  duplicate_applicable: false\n"
-        "  ordering_applicable: false\n"
-        "  scale_applicable: false\n"
-        "  boundary_applicable: false\n"
-        "  symmetry_applicable: false\n"
-        "  null_check_columns: [\"name\", \"email\"]\n"
-        "  null_fix_hint: \"Ensure SELECT returns non-NULL name and email.\"\n\n"
+        "ALWAYS include all five top-level keys. Set applicable=true only when "
+        "the listed signals are present. Populate data fields only when applicable=true.\n\n"
+        "Single-test example (only null applies):\n"
+        "{\n"
+        "  \"null\": {\"applicable\": true, \"check_columns\": [\"name\", \"email\"], \"fix_hint\": \"Ensure non-NULL name and email.\"},\n"
+        "  \"duplicate\": {\"applicable\": false},\n"
+        "  \"ordering\": {\"applicable\": false},\n"
+        "  \"scale\": {\"applicable\": false},\n"
+        "  \"boundary\": {\"applicable\": false}\n"
+        "}\n\n"
         "Multi-test example (null and ordering both apply):\n"
-        "  null_applicable: true\n"
-        "  duplicate_applicable: false\n"
-        "  ordering_applicable: true\n"
-        "  scale_applicable: false\n"
-        "  boundary_applicable: false\n"
-        "  symmetry_applicable: false\n"
-        "  null_check_columns: [\"name\", \"email\"]\n"
-        "  null_fix_hint: \"Ensure non-NULL name and email.\"\n"
-        "  ordering_required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
-        "  ordering_order_by_column: \"total_sales\"\n"
-        "  ordering_order_by_direction: \"DESC\"\n"
-        "  ordering_order_limit: 3\n"
-        "  ordering_fix_hint: \"Add ORDER BY total_sales DESC LIMIT 3.\"\n\n"
-        "No-test example (no optional tests apply):\n"
-        "  null_applicable: false\n"
-        "  duplicate_applicable: false\n"
-        "  ordering_applicable: false\n"
-        "  scale_applicable: false\n"
-        "  boundary_applicable: false\n"
-        "  symmetry_applicable: false\n\n"
+        "{\n"
+        "  \"null\": {\"applicable\": true, \"check_columns\": [\"name\", \"email\"], \"fix_hint\": \"Ensure non-NULL name and email.\"},\n"
+        "  \"duplicate\": {\"applicable\": false},\n"
+        "  \"ordering\": {\"applicable\": true, \"order_by_column\": \"total_sales\", \"order_by_direction\": \"DESC\", \"order_limit\": 3, \"required_sql_keywords\": [\"ORDER BY\", \"LIMIT\"], \"fix_hint\": \"Add ORDER BY total_sales DESC LIMIT 3.\"},\n"
+        "  \"scale\": {\"applicable\": false},\n"
+        "  \"boundary\": {\"applicable\": false}\n"
+        "}\n\n"
+        "No-test example:\n"
+        "{\n"
+        "  \"null\": {\"applicable\": false},\n"
+        "  \"duplicate\": {\"applicable\": false},\n"
+        "  \"ordering\": {\"applicable\": false},\n"
+        "  \"scale\": {\"applicable\": false},\n"
+        "  \"boundary\": {\"applicable\": false}\n"
+        "}\n\n"
         "━━━ WHEN TO SET EACH FLAG TRUE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "null_applicable=true: question asks for attributes that may be sparsely populated\n"
+        "null.applicable=true: question asks for attributes that may be sparsely populated\n"
         "  (contact info, descriptions, bios, website URLs, secondary fields) OR schema has\n"
         "  nullable output columns OR query likely uses a LEFT JOIN.\n"
         "  Example:\n"
         "    Question: 'List the full name and email address of every librarian.'\n"
         "    Schema: librarians(id, name, email) — email is nullable\n"
-        "    → null_applicable: true\n"
-        "       null_check_columns: [\"name\", \"email\"]\n"
-        "       null_fix_hint: \"Ensure SELECT returns non-NULL name and email. Check JOIN and WHERE conditions.\"\n\n"
-        "duplicate_applicable=true: question lists entities (not aggregates) AND the query\n"
+        "    → {\"null\": {\"applicable\": true, \"check_columns\": [\"name\", \"email\"],\n"
+        "                \"fix_hint\": \"Ensure SELECT returns non-NULL name and email.\"}}\n\n"
+        "duplicate.applicable=true: question lists entities (not aggregates) AND the query\n"
         "  joins to a one-to-many related table.\n"
         "  Example:\n"
         "    Question: 'List the names of all customers who have placed at least one order.'\n"
         "    Schema: customers(id, name), orders(id, customer_id, amount)\n"
-        "    One customer → many orders → JOIN can produce duplicate rows.\n"
-        "    → duplicate_applicable: true\n"
-        "       duplicate_verification_sql: \"SELECT COUNT(DISTINCT id) FROM customers\"\n"
-        "       duplicate_fix_hint: \"Add DISTINCT to SELECT or use EXISTS/IN subquery.\"\n\n"
-        "ordering_applicable=true: question uses ranking/superlative language.\n"
+        "    → {\"duplicate\": {\"applicable\": true,\n"
+        "                     \"verification_sql\": \"SELECT COUNT(DISTINCT id) FROM customers\",\n"
+        "                     \"fix_hint\": \"Add DISTINCT or use EXISTS/IN subquery.\"}}\n\n"
+        "ordering.applicable=true: question uses ranking/superlative language.\n"
         "  Signals: 'top N', 'bottom N', 'highest', 'lowest', 'best', 'worst', 'most', 'fewest',\n"
         "           'ranked', 'who has the most/least', 'which X has the highest/lowest Y'\n"
-        "  Set ordering_order_by_direction: 'DESC' for highest/best/most/top,\n"
-        "                                   'ASC' for lowest/worst/fewest/bottom.\n"
         "  Example (explicit count):\n"
         "    Question: 'What are the top 3 best-selling products this year?'\n"
-        "    → ordering_applicable: true\n"
-        "       ordering_required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
-        "       ordering_order_by_column: \"total_sales\"\n"
-        "       ordering_order_by_direction: \"DESC\"\n"
-        "       ordering_order_limit: 3\n"
-        "       ordering_fix_hint: \"Add ORDER BY total_sales DESC LIMIT 3.\"\n\n"
+        "    → {\"ordering\": {\"applicable\": true, \"order_by_column\": \"total_sales\",\n"
+        "                    \"order_by_direction\": \"DESC\", \"order_limit\": 3,\n"
+        "                    \"required_sql_keywords\": [\"ORDER BY\", \"LIMIT\"],\n"
+        "                    \"fix_hint\": \"Add ORDER BY total_sales DESC LIMIT 3.\"}}\n\n"
         "  Example (superlative — single entity):\n"
         "    Question: 'Which hospital has the lowest average wait time?'\n"
-        "    → ordering_applicable: true\n"
-        "       ordering_required_sql_keywords: [\"ORDER BY\", \"LIMIT\"]\n"
-        "       ordering_order_by_column: \"avg_wait_time\"\n"
-        "       ordering_order_by_direction: \"ASC\"\n"
-        "       ordering_order_limit: 1\n"
-        "       ordering_fix_hint: \"Add ORDER BY avg_wait_time ASC LIMIT 1.\"\n\n"
-        "scale_applicable=true: result has a tight, well-known numeric range.\n"
+        "    → {\"ordering\": {\"applicable\": true, \"order_by_column\": \"avg_wait_time\",\n"
+        "                    \"order_by_direction\": \"ASC\", \"order_limit\": 1,\n"
+        "                    \"required_sql_keywords\": [\"ORDER BY\", \"LIMIT\"],\n"
+        "                    \"fix_hint\": \"Add ORDER BY avg_wait_time ASC LIMIT 1.\"}}\n\n"
+        "scale.applicable=true: result has a tight, well-known numeric range.\n"
         "  ONLY for: percentages (0–100), probabilities (0–1), ratings on fixed scales (1–5, 0–10),\n"
         "            ages (0–120). NOT for open-ended counts, sums, or averages.\n"
         "  Example:\n"
         "    Question: 'What is the average review rating for each restaurant?'\n"
-        "    → scale_applicable: true\n"
-        "       scale_numeric_min: 1\n"
-        "       scale_numeric_max: 5\n"
-        "       scale_fix_hint: \"Verify AVG(rating) is between 1 and 5.\"\n\n"
-        "boundary_applicable=true: question defines a specific bounded time window where an\n"
+        "    → {\"scale\": {\"applicable\": true, \"numeric_min\": 1, \"numeric_max\": 5,\n"
+        "                 \"fix_hint\": \"Verify AVG(rating) is between 1 and 5.\"}}\n\n"
+        "boundary.applicable=true: question defines a specific bounded time window where an\n"
         "  off-by-one boundary (wrong quarter, wrong year span) would change the answer.\n"
         "  NOT for simple year-equality ('in 2015') or open-ended conditions ('after 2015').\n"
         "  Example:\n"
         "    Question: 'How many prescriptions were issued in the first quarter of 2022?'\n"
-        "    → boundary_applicable: true\n"
-        "       boundary_boundary_description: \"Q1 2022 (January 1 – March 31, 2022)\"\n"
-        "       boundary_expected_outcome: \"WHERE clause filters issue_date BETWEEN 2022-01-01 AND 2022-03-31\"\n"
-        "       boundary_fix_hint: \"Add WHERE issue_date BETWEEN '2022-01-01' AND '2022-03-31'\"\n\n"
-        "symmetry_applicable=true: question asks for a total that decomposes into named sub-groups.\n"
-        "  Signals: 'broken down by', 'split by', 'for each category/type/group', 'sum of A and B'\n"
-        "  Example:\n"
-        "    Question: 'What is the total loan amount issued, broken down by loan type?'\n"
-        "    → symmetry_applicable: true\n"
-        "       symmetry_verification_sql: \"SELECT SUM(amount) FROM loans\"\n"
-        "       symmetry_fix_hint: \"Verify that GROUP BY loan_type sums equal SELECT SUM(amount) FROM loans.\"\n\n"
+        "    → {\"boundary\": {\"applicable\": true,\n"
+        "                    \"boundary_description\": \"Q1 2022 (January 1 - March 31, 2022)\",\n"
+        "                    \"expected_outcome\": \"WHERE issue_date BETWEEN 2022-01-01 AND 2022-03-31\",\n"
+        "                    \"fix_hint\": \"Add WHERE issue_date BETWEEN '2022-01-01' AND '2022-03-31'\"}}\n\n"
         "━━━ RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "- ALWAYS set all 6 *_applicable flags (true or false). Never omit a flag.\n"
+        "- ALWAYS include all 5 top-level keys (null, duplicate, ordering, scale, boundary).\n"
         "- Populate data fields ONLY for tests where applicable=true.\n"
         "- Do NOT include a grain test — that is generated by a separate call.\n"
-        "- For boundary and scale, all signal conditions must hold (see individual sections).\n"
-        "- For null, duplicate, ordering, symmetry, a single clear signal is sufficient.\n"
+        "- For boundary and scale, all signal conditions must hold.\n"
+        "- For null, duplicate, and ordering, a single clear signal is sufficient.\n"
         "- When a test is applicable but required data cannot be determined, set applicable=false.\n"
-        "- All *_verification_sql fields must be valid SQLite SELECT queries against raw database tables.\n"
+        "- All verification_sql fields must be valid SQLite SELECT queries against raw database tables.\n"
         "- fix_hint must be concrete: name specific SQL clauses or expressions to add or change.\n"
     ),
     cache=True,
@@ -484,5 +482,5 @@ _COLUMN_ALIGNMENT_SYSTEM = CacheableText(
 # Backward-compat aliases (for existing test patches and imports)
 # ---------------------------------------------------------------------------
 
-_PLAN_TOOL = _OPTIONAL_TESTS_TOOL
+_PLAN_SCHEMA = _OPTIONAL_TESTS_SCHEMA  # new name
 _PLAN_SYSTEM = _OPTIONAL_TESTS_SYSTEM

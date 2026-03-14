@@ -13,7 +13,7 @@ Package structure
 _constants.py           — penalty/bonus constants, test-type frozensets
 _ordering_helpers.py    — _extract_limit_from_question, _derive_direction_from_question
 _models.py              — VerificationTestSpec, VerificationTestResult, VerificationEvaluation
-_llm_schemas.py         — _PLAN_TOOL, _COLUMN_ALIGNMENT_TOOL, _PLAN_SYSTEM, _COLUMN_ALIGNMENT_SYSTEM
+_llm_schemas.py         — _OPTIONAL_TESTS_SCHEMA, _COLUMN_ALIGNMENT_TOOL, _PLAN_SYSTEM, _COLUMN_ALIGNMENT_SYSTEM
 _cheap_evaluators.py    — CheapEvaluatorMixin (_eval_grain/null/duplicate/ordering/scale)
 _expensive_evaluators.py— ExpensiveEvaluatorMixin (_eval_column_alignment, _eval_symmetry)
 query_verifier.py       — QueryVerifier class + backward-compat re-exports

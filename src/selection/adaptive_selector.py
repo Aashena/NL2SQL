@@ -10,8 +10,8 @@ Steps:
   9.2 — Fast path (unanimous): return shortest SQL, 0 API calls.
   9.3 — Representative selection: 1 per cluster, sorted by size then generator rank.
   9.4 — Pairwise tournament: C(m,2) comparisons via asyncio.gather().
-  9.5 — Final selection: argmax wins; tiebreakers: cluster size, confidence, generator rank.
-  9.6 — Fallback: if <2 executable candidates, return highest-confidence candidate.
+  9.5 — Final selection: argmax wins; tiebreakers: cluster size, generator rank.
+  9.6 — Fallback: if <2 executable candidates, return best-ranked candidate by generator rank.
 """
 from __future__ import annotations
 
@@ -42,7 +42,6 @@ class SelectionResult:
     final_sql: str
     selection_method: str        # "fast_path" | "tournament" | "fallback"
     tournament_wins: dict        # generator_id → win count
-    confidence: float
     cluster_count: int
     candidates_evaluated: int
 
@@ -341,17 +340,19 @@ class AdaptiveSelector:
                 final_sql="",
                 selection_method="fallback",
                 tournament_wins={},
-                confidence=0.0,
                 cluster_count=0,
                 candidates_evaluated=0,
             )
 
         # Step 9.6: Check if any executable candidates exist
-        executable = [c for c in candidates if c.confidence_score > 0]
+        executable = [
+            c for c in candidates
+            if c.execution_result.success and not c.execution_result.is_empty
+        ]
 
         if len(executable) < 2:
-            # Fallback: return highest confidence candidate
-            best = max(candidates, key=lambda c: c.confidence_score)
+            # Fallback: return best-ranked candidate by generator tier
+            best = min(candidates, key=lambda c: _generator_rank(c.generator_id))
             logger.warning(
                 "Fewer than 2 executable candidates (found %d); using fallback.",
                 len(executable),
@@ -359,20 +360,18 @@ class AdaptiveSelector:
             get_tracker().record(FallbackEvent(
                 component="adaptive_selector",
                 trigger="empty_candidates",
-                action="highest_confidence_fallback",
+                action="best_rank_fallback",
                 severity="warning",
                 details={
                     "executable_count": len(executable),
                     "total_candidates": len(candidates),
                     "best_generator": best.generator_id,
-                    "best_confidence": best.confidence_score,
                 },
             ))
             return SelectionResult(
                 final_sql=best.final_sql,
                 selection_method="fallback",
                 tournament_wins={},
-                confidence=best.confidence_score,
                 cluster_count=len(executable),
                 candidates_evaluated=len(candidates),
             )
@@ -406,22 +405,18 @@ class AdaptiveSelector:
                 final_sql=best_cand.final_sql,
                 selection_method="fast_path",
                 tournament_wins={},
-                confidence=best_cand.confidence_score,
                 cluster_count=1,
                 candidates_evaluated=len(executable),
             )
 
         # Step 9.3: Representative selection — 1 per cluster
-        # For each cluster, pick the rep with highest confidence (ties: shortest SQL)
+        # For each cluster, pick the shortest SQL as rep (ties: generator rank)
         representatives: list[tuple[str, "FixedCandidate", ExecutionResult, int]] = []
         # (cluster_key, rep_candidate, rep_result, cluster_size)
         for cluster_key_str, members in clusters.items():
-            rep_cand, rep_result = max(
+            rep_cand, rep_result = min(
                 members,
-                key=lambda cr: (
-                    cr[0].confidence_score,
-                    -len(cr[0].final_sql),  # negative length for tie-break (shorter is better)
-                ),
+                key=lambda cr: (len(cr[0].final_sql), _generator_rank(cr[0].generator_id)),
             )
             cluster_size = len(members)
             representatives.append((cluster_key_str, rep_cand, rep_result, cluster_size))
@@ -543,12 +538,12 @@ class AdaptiveSelector:
                 wins[winner_id] += 1
 
         # Step 9.5: Final selection
-        # Winner = argmax wins; tiebreakers: cluster size, confidence, generator rank
+        # Winner = argmax wins; tiebreakers: cluster size, generator rank
         def _final_sort_key(rep_tuple):
             ck, cand, result, size = rep_tuple
             gen_wins = wins.get(cand.generator_id, 0)
-            # Sort descending by wins, then cluster size, then confidence, then generator rank
-            return (-gen_wins, -size, -cand.confidence_score, _generator_rank(cand.generator_id))
+            # Sort descending by wins, then cluster size, then generator rank
+            return (-gen_wins, -size, _generator_rank(cand.generator_id))
 
         representatives.sort(key=_final_sort_key)
         winner_tuple = representatives[0]
@@ -558,7 +553,6 @@ class AdaptiveSelector:
             final_sql=winner_cand.final_sql,
             selection_method="tournament",
             tournament_wins=wins,
-            confidence=winner_cand.confidence_score,
             cluster_count=cluster_count,
             candidates_evaluated=len(executable),
         )

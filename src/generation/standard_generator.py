@@ -114,7 +114,8 @@ class StandardAndComplexGenerator:
                 max_tokens=4096,
                 temperature=0.3,
             ),
-            # B2: complex SQL prompt, powerful model — 4096 tokens to avoid MAX_TOKENS truncation
+            # B2: complex SQL prompt, powerful model — 8192 tokens (powerful models are more
+            # verbose and generate longer CTEs/window-function queries; 4096 caused truncation)
             # temperature=0.3 for slight variation while remaining close to deterministic
             self._generate_one(
                 candidate_id="complex_B2_s1",
@@ -123,7 +124,7 @@ class StandardAndComplexGenerator:
                 system_template=_B2_SYSTEM_TEMPLATE,
                 model=settings.model_powerful_list,
                 user_prompt=user_prompt,
-                max_tokens=4096,
+                max_tokens=8192,
                 temperature=0.3,
             ),
             self._generate_one(
@@ -133,7 +134,7 @@ class StandardAndComplexGenerator:
                 system_template=b2_s2_template,
                 model=settings.model_powerful_list,
                 user_prompt=user_prompt,
-                max_tokens=4096,
+                max_tokens=8192,
                 temperature=0.3,
             ),
         ]

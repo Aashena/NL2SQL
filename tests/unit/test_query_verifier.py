@@ -1563,22 +1563,21 @@ def test_derive_direction_from_question(question, expected_dir):
 
 
 # ---------------------------------------------------------------------------
-# Tests for flat *_applicable schema in _generate_optional_tests()
+# Tests for nested *_applicable schema in _generate_optional_tests()
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_generate_optional_tests_flat_schema_no_tests():
+async def test_generate_optional_tests_nested_schema_no_tests():
     """All applicable flags false → empty specs list."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(
         return_value=LLMResponse(
             tool_inputs=[{
-                "null_applicable": False,
-                "duplicate_applicable": False,
-                "ordering_applicable": False,
-                "scale_applicable": False,
-                "boundary_applicable": False,
-                "symmetry_applicable": False,
+                "null": {"applicable": False},
+                "duplicate": {"applicable": False},
+                "ordering": {"applicable": False},
+                "scale": {"applicable": False},
+                "boundary": {"applicable": False},
             }],
             text=None,
             input_tokens=50,
@@ -1596,20 +1595,17 @@ async def test_generate_optional_tests_flat_schema_no_tests():
 
 
 @pytest.mark.asyncio
-async def test_generate_optional_tests_flat_schema_null_only():
-    """null_applicable=true with data → one null spec; others false → ignored."""
+async def test_generate_optional_tests_nested_schema_null_only():
+    """null.applicable=true with data → one null spec; others false → ignored."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(
         return_value=LLMResponse(
             tool_inputs=[{
-                "null_applicable": True,
-                "duplicate_applicable": False,
-                "ordering_applicable": False,
-                "scale_applicable": False,
-                "boundary_applicable": False,
-                "symmetry_applicable": False,
-                "null_check_columns": ["name", "email"],
-                "null_fix_hint": "Ensure non-NULL name and email.",
+                "null": {"applicable": True, "check_columns": ["name", "email"], "fix_hint": "Ensure non-NULL name and email."},
+                "duplicate": {"applicable": False},
+                "ordering": {"applicable": False},
+                "scale": {"applicable": False},
+                "boundary": {"applicable": False},
             }],
             text=None,
             input_tokens=50,
@@ -1630,23 +1626,24 @@ async def test_generate_optional_tests_flat_schema_null_only():
 
 
 @pytest.mark.asyncio
-async def test_generate_optional_tests_flat_schema_ordering():
-    """ordering_applicable=true → ordering spec with prefixed fields parsed correctly."""
+async def test_generate_optional_tests_nested_schema_ordering():
+    """ordering.applicable=true → ordering spec with nested fields parsed correctly."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(
         return_value=LLMResponse(
             tool_inputs=[{
-                "null_applicable": False,
-                "duplicate_applicable": False,
-                "ordering_applicable": True,
-                "scale_applicable": False,
-                "boundary_applicable": False,
-                "symmetry_applicable": False,
-                "ordering_required_sql_keywords": ["ORDER BY", "LIMIT"],
-                "ordering_order_by_column": "total_sales",
-                "ordering_order_by_direction": "DESC",
-                "ordering_order_limit": 3,
-                "ordering_fix_hint": "Add ORDER BY total_sales DESC LIMIT 3.",
+                "null": {"applicable": False},
+                "duplicate": {"applicable": False},
+                "ordering": {
+                    "applicable": True,
+                    "required_sql_keywords": ["ORDER BY", "LIMIT"],
+                    "order_by_column": "total_sales",
+                    "order_by_direction": "DESC",
+                    "order_limit": 3,
+                    "fix_hint": "Add ORDER BY total_sales DESC LIMIT 3.",
+                },
+                "scale": {"applicable": False},
+                "boundary": {"applicable": False},
             }],
             text=None,
             input_tokens=50,
@@ -1670,26 +1667,27 @@ async def test_generate_optional_tests_flat_schema_ordering():
 
 
 @pytest.mark.asyncio
-async def test_generate_optional_tests_flat_schema_multiple_applicable():
+async def test_generate_optional_tests_nested_schema_multiple_applicable():
     """null + duplicate + ordering all true → three specs, no cross-contamination."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(
         return_value=LLMResponse(
             tool_inputs=[{
-                "null_applicable": True,
-                "duplicate_applicable": True,
-                "ordering_applicable": True,
-                "scale_applicable": False,
-                "boundary_applicable": False,
-                "symmetry_applicable": False,
-                "null_check_columns": ["name"],
-                "null_fix_hint": "Check name column.",
-                "duplicate_verification_sql": "SELECT COUNT(DISTINCT id) FROM customers",
-                "duplicate_fix_hint": "Add DISTINCT.",
-                "ordering_required_sql_keywords": ["ORDER BY"],
-                "ordering_order_by_column": "score",
-                "ordering_order_by_direction": "DESC",
-                "ordering_fix_hint": "Add ORDER BY score DESC.",
+                "null": {"applicable": True, "check_columns": ["name"], "fix_hint": "Check name column."},
+                "duplicate": {
+                    "applicable": True,
+                    "verification_sql": "SELECT COUNT(DISTINCT id) FROM customers",
+                    "fix_hint": "Add DISTINCT.",
+                },
+                "ordering": {
+                    "applicable": True,
+                    "required_sql_keywords": ["ORDER BY"],
+                    "order_by_column": "score",
+                    "order_by_direction": "DESC",
+                    "fix_hint": "Add ORDER BY score DESC.",
+                },
+                "scale": {"applicable": False},
+                "boundary": {"applicable": False},
             }],
             text=None,
             input_tokens=60,
@@ -1708,26 +1706,23 @@ async def test_generate_optional_tests_flat_schema_multiple_applicable():
     assert "null" in types
     assert "duplicate" in types
     assert "ordering" in types
-    # No cross-contamination: duplicate spec uses duplicate_verification_sql
+    # No cross-contamination: duplicate spec uses verification_sql from duplicate object
     dup = next(s for s in specs if s.test_type == "duplicate")
     assert dup.verification_sql == "SELECT COUNT(DISTINCT id) FROM customers"
 
 
 @pytest.mark.asyncio
-async def test_generate_optional_tests_flat_schema_applicable_but_missing_data():
+async def test_generate_optional_tests_nested_schema_applicable_but_missing_data():
     """applicable=true but required data field missing → spec skipped with warning."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(
         return_value=LLMResponse(
             tool_inputs=[{
-                "null_applicable": True,
-                "duplicate_applicable": False,
-                "ordering_applicable": False,
-                "scale_applicable": False,
-                "boundary_applicable": False,
-                "symmetry_applicable": False,
-                # null_check_columns intentionally absent
-                "null_fix_hint": "Check columns.",
+                "null": {"applicable": True, "fix_hint": "Check columns."},  # check_columns absent
+                "duplicate": {"applicable": False},
+                "ordering": {"applicable": False},
+                "scale": {"applicable": False},
+                "boundary": {"applicable": False},
             }],
             text=None,
             input_tokens=50,
@@ -1741,29 +1736,27 @@ async def test_generate_optional_tests_flat_schema_applicable_but_missing_data()
             evidence="",
             schema="CREATE TABLE librarians (id INTEGER, email TEXT);",
         )
-    # null_check_columns missing → spec discarded
+    # check_columns missing → spec discarded
     assert specs == []
 
 
 @pytest.mark.asyncio
-async def test_generate_optional_tests_flat_schema_scale_and_boundary():
-    """scale and boundary tests parsed from flat prefixed fields."""
+async def test_generate_optional_tests_nested_schema_scale_and_boundary():
+    """scale and boundary tests parsed from nested objects."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(
         return_value=LLMResponse(
             tool_inputs=[{
-                "null_applicable": False,
-                "duplicate_applicable": False,
-                "ordering_applicable": False,
-                "scale_applicable": True,
-                "boundary_applicable": True,
-                "symmetry_applicable": False,
-                "scale_numeric_min": 0,
-                "scale_numeric_max": 100,
-                "scale_fix_hint": "Result must be 0–100.",
-                "boundary_boundary_description": "Q1 2022 (Jan 1 – Mar 31)",
-                "boundary_expected_outcome": "WHERE date BETWEEN 2022-01-01 AND 2022-03-31",
-                "boundary_fix_hint": "Add date filter.",
+                "null": {"applicable": False},
+                "duplicate": {"applicable": False},
+                "ordering": {"applicable": False},
+                "scale": {"applicable": True, "numeric_min": 0, "numeric_max": 100, "fix_hint": "Result must be 0\u2013100."},
+                "boundary": {
+                    "applicable": True,
+                    "boundary_description": "Q1 2022 (Jan 1 \u2013 Mar 31)",
+                    "expected_outcome": "WHERE date BETWEEN 2022-01-01 AND 2022-03-31",
+                    "fix_hint": "Add date filter.",
+                },
             }],
             text=None,
             input_tokens=50,

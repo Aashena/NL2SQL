@@ -23,7 +23,6 @@ Test types:
 
   Expensive (1 LLM call each, run every iteration):
     boundary         — date/time constraints match the question's period
-    symmetry         — aggregate total matches sum of sub-groups
 
 Module layout
 -------------
@@ -34,7 +33,7 @@ without modification.  Implementation details live in the submodules:
   _constants.py           — penalty/bonus constants, test-type frozensets
   _ordering_helpers.py    — _extract_limit_from_question, _derive_direction_from_question
   _models.py              — VerificationTestSpec, VerificationTestResult, VerificationEvaluation
-  _llm_schemas.py         — _PLAN_TOOL, _COLUMN_ALIGNMENT_TOOL, _PLAN_SYSTEM, _COLUMN_ALIGNMENT_SYSTEM
+  _llm_schemas.py         — _OPTIONAL_TESTS_SCHEMA, _COLUMN_ALIGNMENT_TOOL, _PLAN_SYSTEM, _COLUMN_ALIGNMENT_SYSTEM
   _cheap_evaluators.py    — CheapEvaluatorMixin (_eval_grain/null/duplicate/ordering/scale)
   _expensive_evaluators.py— ExpensiveEvaluatorMixin (_eval_column_alignment, _eval_symmetry)
 
@@ -87,10 +86,10 @@ from src.verification._llm_schemas import (  # noqa: F401
     _COLUMN_ALIGNMENT_TOOL,
     _GRAIN_SYSTEM,
     _GRAIN_TOOL,
+    _OPTIONAL_TESTS_SCHEMA,
     _OPTIONAL_TESTS_SYSTEM,
-    _OPTIONAL_TESTS_TOOL,
+    _PLAN_SCHEMA,   # backward-compat alias
     _PLAN_SYSTEM,   # backward-compat alias
-    _PLAN_TOOL,     # backward-compat alias
 )
 from src.verification._cheap_evaluators import CheapEvaluatorMixin
 from src.verification._expensive_evaluators import ExpensiveEvaluatorMixin
@@ -224,7 +223,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
     ) -> list[VerificationTestSpec]:
         """
         Dedicated LLM call (model_powerful) for optional tests: null, duplicate,
-        ordering, scale, boundary, symmetry. Grain is excluded from this call.
+        ordering, scale, boundary. Grain is excluded from this call.
 
         Returns an empty list on any LLM failure — the grain spec is unaffected.
         """
@@ -245,100 +244,95 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
                 model=settings.model_powerful,
                 system=[_OPTIONAL_TESTS_SYSTEM],
                 messages=[{"role": "user", "content": user_msg}],
-                tools=[_OPTIONAL_TESTS_TOOL],
-                tool_choice_name="verification_plan",
+                tools=[],
+                response_schema=_OPTIONAL_TESTS_SCHEMA,
                 temperature=0.0,
-                max_tokens=1800,
+                max_tokens=4096,
             )
             if not response.tool_inputs:
                 return []
-            # Flat schema: all 6 *_applicable booleans are always present (required).
-            # Data fields are prefixed (e.g., null_check_columns) and only populated
-            # when the corresponding *_applicable flag is true.
+            # Nested schema: each test type is a top-level key whose value is an
+            # object with "applicable" (required) and optional data fields.
             raw = response.tool_inputs[0]
             specs: list[VerificationTestSpec] = []
 
             # null test
-            if raw.get("null_applicable"):
-                null_cols = raw.get("null_check_columns")
+            null_spec = raw.get("null") or {}
+            if null_spec.get("applicable"):
+                null_cols = null_spec.get("check_columns")
                 if null_cols:
                     specs.append(VerificationTestSpec(
                         test_type="null",
                         check_columns=null_cols,
-                        fix_hint=raw.get("null_fix_hint") or "",
+                        fix_hint=null_spec.get("fix_hint") or "",
                     ))
                 else:
-                    logger.warning("null_applicable=true but null_check_columns missing — skipping")
+                    logger.warning("null.applicable=true but check_columns missing — skipping")
 
             # duplicate test
-            if raw.get("duplicate_applicable"):
-                dup_sql = raw.get("duplicate_verification_sql")
+            dup_spec = raw.get("duplicate") or {}
+            if dup_spec.get("applicable"):
+                dup_sql = dup_spec.get("verification_sql")
                 if dup_sql:
                     specs.append(VerificationTestSpec(
                         test_type="duplicate",
                         verification_sql=dup_sql,
-                        fix_hint=raw.get("duplicate_fix_hint") or "",
+                        fix_hint=dup_spec.get("fix_hint") or "",
                     ))
                 else:
-                    logger.warning("duplicate_applicable=true but duplicate_verification_sql missing — skipping")
+                    logger.warning("duplicate.applicable=true but verification_sql missing — skipping")
 
             # ordering test
-            if raw.get("ordering_applicable"):
-                ord_col = raw.get("ordering_order_by_column")
+            ord_spec = raw.get("ordering") or {}
+            if ord_spec.get("applicable"):
+                ord_col = ord_spec.get("order_by_column")
                 if ord_col:
                     specs.append(VerificationTestSpec(
                         test_type="ordering",
-                        required_sql_keywords=raw.get("ordering_required_sql_keywords") or ["ORDER BY"],
+                        required_sql_keywords=ord_spec.get("required_sql_keywords") or ["ORDER BY"],
                         order_by_column=ord_col,
-                        order_by_direction=raw.get("ordering_order_by_direction"),
-                        order_limit=raw.get("ordering_order_limit"),
-                        fix_hint=raw.get("ordering_fix_hint") or "",
+                        order_by_direction=ord_spec.get("order_by_direction"),
+                        order_limit=ord_spec.get("order_limit"),
+                        fix_hint=ord_spec.get("fix_hint") or "",
                     ))
                 else:
-                    logger.warning("ordering_applicable=true but ordering_order_by_column missing — skipping")
+                    logger.warning("ordering.applicable=true but order_by_column missing — skipping")
 
             # scale test
-            if raw.get("scale_applicable"):
-                s_min = raw.get("scale_numeric_min")
-                s_max = raw.get("scale_numeric_max")
+            scale_spec = raw.get("scale") or {}
+            if scale_spec.get("applicable"):
+                s_min = scale_spec.get("numeric_min")
+                s_max = scale_spec.get("numeric_max")
                 if s_min is not None and s_max is not None:
                     specs.append(VerificationTestSpec(
                         test_type="scale",
                         numeric_min=s_min,
                         numeric_max=s_max,
-                        fix_hint=raw.get("scale_fix_hint") or "",
+                        fix_hint=scale_spec.get("fix_hint") or "",
                     ))
                 else:
-                    logger.warning("scale_applicable=true but scale_numeric_min/max missing — skipping")
+                    logger.warning("scale.applicable=true but numeric_min/max missing — skipping")
 
             # boundary test
-            if raw.get("boundary_applicable"):
-                b_desc = raw.get("boundary_boundary_description")
-                b_outcome = raw.get("boundary_expected_outcome")
+            boundary_spec = raw.get("boundary") or {}
+            if boundary_spec.get("applicable"):
+                b_desc = boundary_spec.get("boundary_description")
+                b_outcome = boundary_spec.get("expected_outcome")
                 if b_desc and b_outcome:
                     specs.append(VerificationTestSpec(
                         test_type="boundary",
                         boundary_description=b_desc,
                         expected_outcome=b_outcome,
-                        fix_hint=raw.get("boundary_fix_hint") or "",
+                        fix_hint=boundary_spec.get("fix_hint") or "",
                     ))
                 else:
-                    logger.warning("boundary_applicable=true but boundary_boundary_description/expected_outcome missing — skipping")
-
-            # symmetry test
-            if raw.get("symmetry_applicable"):
-                sym_sql = raw.get("symmetry_verification_sql")
-                if sym_sql:
-                    specs.append(VerificationTestSpec(
-                        test_type="symmetry",
-                        verification_sql=sym_sql,
-                        fix_hint=raw.get("symmetry_fix_hint") or "",
-                    ))
-                else:
-                    logger.warning("symmetry_applicable=true but symmetry_verification_sql missing — skipping")
+                    logger.warning("boundary.applicable=true but boundary_description/expected_outcome missing — skipping")
 
             return specs
         except LLMMalformedToolError as exc:
+            # LLMMalformedToolError can still occur from other tool-use paths (grain,
+            # column_alignment) but should be extremely rare for JSON mode.  Keep the
+            # handler for safety — it will surface if something unexpected happens.
             logger.warning("Optional tests MALFORMED_FUNCTION_CALL: %s — returning empty", exc)
             return []
         except LLMError as exc:
@@ -464,7 +458,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
     ) -> list[VerificationTestSpec]:
         """Generate optional test specs. Called AFTER the grain fix phase.
 
-        Returns specs for: null, duplicate, ordering, scale, boundary, symmetry.
+        Returns specs for: null, duplicate, ordering, scale, boundary.
         Returns an empty list on any LLM failure.
         """
         try:
@@ -591,8 +585,6 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
                 return await self._eval_column_alignment(spec, sql, exec_result)
             elif tt == "boundary":
                 return await self._eval_boundary(spec, sql)
-            elif tt == "symmetry":
-                return self._eval_symmetry(spec, exec_result, db_path)
             else:
                 return VerificationTestResult(
                     test_type=tt,
