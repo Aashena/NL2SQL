@@ -64,7 +64,6 @@ def _make_candidate(
         generator_id=generator_id,
         fix_iterations=0,
         execution_result=_make_exec_result(rows, success=success, error=error, is_empty=is_empty),
-        confidence_score=confidence,
     )
 
 

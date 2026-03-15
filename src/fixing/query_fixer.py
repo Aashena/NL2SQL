@@ -22,7 +22,6 @@ Steps:
         including expensive LLM-judgment tests) → if both pass, done;
         else fix with combined feedback.
   8.4 — Produce FixedCandidate with verification results attached.
-  8.5 — Confidence scoring + normalization across the pool.
 
 Fix calls for independent candidates run concurrently via asyncio.gather().
 """
@@ -145,7 +144,6 @@ class FixedCandidate:
     generator_id: str
     fix_iterations: int                              # 0 if no fix was needed
     execution_result: ExecutionResult
-    confidence_score: float                          # normalized [0, 1]
     verification_results: Optional[VerificationEvaluation] = field(
         default=None
     )
@@ -193,7 +191,7 @@ class _ExecPhaseResult:
     sql:            Final SQL after Phase E (may differ from candidate.sql).
     exec_result:    Final execution result after Phase E.
     fix_iterations: Number of exec-fix attempts consumed; carries forward into
-                    Phase G/O for the confidence penalty.
+                    Phase G/O.
     iter_trace:     Phase E trace entries (populated only when trace=True).
     """
     discarded: bool
@@ -201,61 +199,6 @@ class _ExecPhaseResult:
     exec_result: ExecutionResult
     fix_iterations: int
     iter_trace: list[dict]
-
-
-# ---------------------------------------------------------------------------
-# Confidence scoring helpers
-# ---------------------------------------------------------------------------
-
-_AGG_PATTERN = re.compile(
-    r"\b(COUNT|SUM|AVG|MIN|MAX|GROUP\s+BY)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_aggregation_query(sql: str) -> bool:
-    return bool(_AGG_PATTERN.search(sql))
-
-
-def _raw_confidence(
-    execution_result: ExecutionResult,
-    fix_iterations: int,
-    sql: str,
-    verif_eval: Optional[VerificationEvaluation] = None,
-) -> float:
-    """Compute the un-normalized confidence score for a single candidate.
-
-    Rules:
-      +1.0  if execution succeeded and result is non-empty
-      +0.5  plausibility bonus:
-              aggregation query → exactly 1 row is plausible
-              non-aggregation query → 1–100 rows is plausible
-      -0.5  per fix iteration needed
-      +/−   verification adjustment (from VerificationEvaluation.confidence_adjustment)
-       0.0  if still failing after all fix attempts
-    """
-    if not execution_result.success or execution_result.is_empty:
-        return 0.0
-
-    score = 1.0
-
-    # Plausibility bonus
-    n_rows = len(execution_result.rows)
-    if _is_aggregation_query(sql):
-        if n_rows == 1:
-            score += 0.5
-    else:
-        if 1 <= n_rows <= 100:
-            score += 0.5
-
-    # Fix iteration penalty
-    score -= 0.5 * fix_iterations
-
-    # Verification adjustment
-    if verif_eval is not None:
-        score += verif_eval.confidence_adjustment
-
-    return score
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +327,6 @@ class QueryFixer:
         Phase O (optional tests, per-question then per-candidate):
           8.4 — Generate optional verification specs (one LLM call, AFTER grain fix).
           8.5 — Run optional fix loop for all surviving candidates concurrently.
-          8.6 — Normalize confidence scores.
 
         The optional spec generation (8.4) intentionally runs AFTER all candidates'
         grain phases (8.3) so that the question-level plan reflects post-grain state.
@@ -408,7 +350,7 @@ class QueryFixer:
         -------
         list[FixedCandidate] — one per *surviving* candidate (candidates that
         could not be made executable by Phase E are discarded and absent from
-        this list), with confidence scores normalized across the pool.
+        this list).
         """
         self.last_verif_specs = []
 
@@ -547,8 +489,7 @@ class QueryFixer:
             await asyncio.gather(*optional_phase_tasks)
         )
 
-        # Step 8.6: Normalize confidence scores.
-        return _normalize_confidence(fixed_candidates)
+        return fixed_candidates
 
     async def _run_exec_fix_phase(
         self,
@@ -570,8 +511,7 @@ class QueryFixer:
         all attempts it is marked discarded=True; the caller will exclude it from
         Phase G and Phase O and will not include it in the final returned list.
 
-        Fix iterations consumed here carry forward through Phase G and Phase O so
-        that the confidence penalty in _raw_confidence() reflects total fixing effort.
+        Fix iterations consumed here carry forward through Phase G and Phase O.
         """
         # Fast path: candidate already executes with non-empty results — nothing to do.
         if initial_result.success and not initial_result.is_empty:
@@ -1005,18 +945,13 @@ class QueryFixer:
             current_result = new_result
 
         # ------------------------------------------------------------------
-        # Combine grain result + optional results for accurate confidence scoring
+        # Combine grain result + optional results
         # ------------------------------------------------------------------
         combined_eval = _combine_verif_evals(
             candidate_id=candidate.generator_id,
             grain_test_result=grain_out.grain_test_result,
             grain_spec=grain_out.grain_spec,
             optional_eval=last_verif_eval,
-            verifier=self._verifier,
-        )
-
-        raw_score = _raw_confidence(
-            current_result, fix_iterations, current_sql, combined_eval
         )
 
         return FixedCandidate(
@@ -1025,7 +960,6 @@ class QueryFixer:
             generator_id=candidate.generator_id,
             fix_iterations=fix_iterations,
             execution_result=current_result,
-            confidence_score=raw_score,
             verification_results=combined_eval,
             iteration_trace=iter_trace,
             grain_fix_applied=grain_out.grain_fix_applied,
@@ -1414,22 +1348,16 @@ class QueryFixer:
         )
 
 
-# ---------------------------------------------------------------------------
-# Confidence normalization
-# ---------------------------------------------------------------------------
-
 def _combine_verif_evals(
     candidate_id: str,
     grain_test_result: Optional["VerificationTestResult"],
     grain_spec: Optional[VerificationTestSpec],
     optional_eval: Optional[VerificationEvaluation],
-    verifier: "QueryVerifier",
 ) -> Optional[VerificationEvaluation]:
     """Merge a grain-phase VerificationTestResult with an optional-phase VerificationEvaluation.
 
     Used at the end of _run_optional_phase() to produce a single combined VerificationEvaluation
-    for confidence scoring that reflects both the grain pre-fix result and the optional
-    test results from the β-loop.
+    that reflects both the grain pre-fix result and the optional test results from the β-loop.
     """
     if grain_test_result is None and optional_eval is None:
         return None
@@ -1441,7 +1369,6 @@ def _combine_verif_evals(
         all_results.extend(optional_eval.test_results)
 
     all_pass = all(r.status in ("pass", "skip", "error") for r in all_results)
-    adjustment = verifier._compute_adjustment(all_results)
 
     failure_hints: list[str] = []
     # Grain hint: build from grain_spec.fix_hint (optional_eval does not cover grain)
@@ -1458,35 +1385,5 @@ def _combine_verif_evals(
         candidate_id=candidate_id,
         test_results=all_results,
         all_pass=all_pass,
-        confidence_adjustment=adjustment,
         failure_hints=failure_hints,
     )
-
-
-def _normalize_confidence(candidates: list[FixedCandidate]) -> list[FixedCandidate]:
-    """Normalize confidence scores to [0, 1] across the candidate pool.
-
-    Rules:
-    - Candidates with raw_score == 0.0 (failed) keep 0.0 and are excluded
-      from the normalization pool.
-    - Among non-zero candidates:
-        * If all share the same score → all get 1.0
-        * Otherwise → (raw - min) / (max - min)
-    """
-    nonzero = [c for c in candidates if c.confidence_score > 0.0]
-    if not nonzero:
-        return candidates
-
-    min_score = min(c.confidence_score for c in nonzero)
-    max_score = max(c.confidence_score for c in nonzero)
-
-    for c in candidates:
-        if c.confidence_score <= 0.0:
-            c.confidence_score = 0.0
-            continue
-        if max_score == min_score:
-            c.confidence_score = 1.0
-        else:
-            c.confidence_score = (c.confidence_score - min_score) / (max_score - min_score)
-
-    return candidates

@@ -5,7 +5,7 @@ Three models form the data layer for the semantic verification system:
 
   VerificationTestSpec       — defines a single test (generated once per question by the LLM plan)
   VerificationTestResult     — outcome of evaluating one spec against a SQL candidate
-  VerificationEvaluation     — aggregated results + confidence adjustment for one candidate
+  VerificationEvaluation     — aggregated results for one candidate
 """
 from __future__ import annotations
 
@@ -90,5 +90,4 @@ class VerificationEvaluation(BaseModel):
     candidate_id: str
     test_results: list[VerificationTestResult]
     all_pass: bool                 # True if no "fail" results
-    confidence_adjustment: float   # Penalty/bonus to add to raw confidence score
     failure_hints: list[str]       # Formatted hints for the fixer's combined prompt

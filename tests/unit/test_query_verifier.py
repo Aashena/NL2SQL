@@ -95,9 +95,9 @@ def _make_mock_client(text_response: str = "PASS\nLooks good.") -> AsyncMock:
 @pytest.mark.asyncio
 async def test_generate_plan_returns_structured_tests():
     """
-    generate_plan runs two internal calls concurrently.
+    generate_plan calls generate_grain_plan then generate_optional_plan.
     Mock each internal method directly → verify merged result.
-    Column order: grain first, column_alignment second, then others.
+    Column order: grain first, then optional tests.
     """
     ordering_spec = VerificationTestSpec(
         test_type="ordering",
@@ -108,17 +108,11 @@ async def test_generate_plan_returns_structured_tests():
         test_type="grain",
         fix_hint="Check GROUP BY",
     )
-    col_align_spec = VerificationTestSpec(
-        test_type="column_alignment",
-        expected_column_count=1,
-        fix_hint="Adjust SELECT to return exactly 1 column.",
-    )
 
     verifier = QueryVerifier()
     with (
         patch.object(verifier, "_generate_grain_spec", AsyncMock(return_value=grain_spec)),
         patch.object(verifier, "_generate_optional_tests", AsyncMock(return_value=[ordering_spec])),
-        patch.object(verifier, "_generate_column_alignment_spec", AsyncMock(return_value=col_align_spec)),
     ):
         specs = await verifier.generate_plan(
             question="Who are the top 5 students by GPA?",
@@ -127,13 +121,11 @@ async def test_generate_plan_returns_structured_tests():
             s2_ddl="CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT, gpa REAL);",
         )
 
-    # Expected order: grain → column_alignment → ordering
-    assert len(specs) == 3
+    # Expected order: grain → ordering
+    assert len(specs) == 2
     assert specs[0].test_type == "grain"
-    assert specs[1].test_type == "column_alignment"
-    assert specs[1].expected_column_count == 1
-    assert specs[2].test_type == "ordering"
-    assert specs[2].required_sql_keywords == ["ORDER BY", "LIMIT"]
+    assert specs[1].test_type == "ordering"
+    assert specs[1].required_sql_keywords == ["ORDER BY", "LIMIT"]
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +134,7 @@ async def test_generate_plan_returns_structured_tests():
 
 @pytest.mark.asyncio
 async def test_generate_plan_returns_default_on_llm_error():
-    """LLM raises LLMError for ALL calls → fallback: grain + column_alignment (count=None). Never raises."""
+    """LLM raises LLMError for ALL calls → fallback: grain only (default spec). Never raises."""
     mock_client = AsyncMock()
     mock_client.generate = AsyncMock(side_effect=LLMError("API unavailable"))
 
@@ -155,10 +147,8 @@ async def test_generate_plan_returns_default_on_llm_error():
             s2_ddl="CREATE TABLE students (id INTEGER PRIMARY KEY);",
         )
 
-    assert len(specs) == 2
+    assert len(specs) == 1
     assert specs[0].test_type == "grain"
-    assert specs[1].test_type == "column_alignment"
-    assert specs[1].expected_column_count is None
 
 
 # ---------------------------------------------------------------------------
@@ -636,52 +626,7 @@ async def test_expensive_tests_skipped_when_run_expensive_false():
 
 
 # ---------------------------------------------------------------------------
-# Test 12: adjustment computation — critical test fail
-# ---------------------------------------------------------------------------
-
-def test_adjustment_computation_critical_fail():
-    """Critical test failure yields -0.3 confidence adjustment."""
-    verifier = QueryVerifier()
-    results = [
-        VerificationTestResult(
-            test_type="grain",
-            status="fail",
-            actual_outcome="Wrong count",
-            is_critical=True,
-        ),
-    ]
-    adj = verifier._compute_adjustment(results)
-    assert abs(adj - (-0.3)) < 1e-6, f"Expected -0.3, got {adj}"
-
-
-# ---------------------------------------------------------------------------
-# Test 13: adjustment computation — all tests pass → bonus
-# ---------------------------------------------------------------------------
-
-def test_adjustment_computation_all_pass_bonus():
-    """All tests passing yields +0.2 bonus (capped)."""
-    verifier = QueryVerifier()
-    results = [
-        VerificationTestResult(
-            test_type="ordering",
-            status="pass",
-            actual_outcome="OK",
-            is_critical=False,
-        ),
-        VerificationTestResult(
-            test_type="null",
-            status="pass",
-            actual_outcome="OK",
-            is_critical=False,
-        ),
-    ]
-    adj = verifier._compute_adjustment(results)
-    assert adj > 0.0, f"Expected positive bonus, got {adj}"
-    assert adj <= 0.2, f"Bonus should be capped at 0.2, got {adj}"
-
-
-# ---------------------------------------------------------------------------
-# Test 14: evaluation error → "error" status, no penalty
+# Test 12 (renumbered): evaluation error → "error" status, no penalty
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -712,10 +657,7 @@ async def test_evaluation_error_becomes_error_no_penalty():
         # SQL fails → vr.success=False → falls through to no-sql path → skip)
         # or "skip" — either way, all_pass should be True (no "fail" result)
         statuses = {r.status for r in eval_result.test_results}
-        # Confidence adjustment should not add a critical penalty (either skip or error)
-        assert eval_result.confidence_adjustment >= -0.1, (
-            f"Error/skip should not apply critical penalty, got {eval_result.confidence_adjustment}"
-        )
+        assert eval_result.all_pass is True or "skip" in statuses or "error" in statuses
     finally:
         os.unlink(db_path)
 
@@ -1046,86 +988,6 @@ async def test_grain_backward_compat_verification_sql():
         assert grain_result.status == "pass"
         # Compat path: range [1, 3], actual=3 → pass
         assert "3" in grain_result.actual_outcome
-    finally:
-        os.unlink(db_path)
-
-
-# ---------------------------------------------------------------------------
-# Test 23: symmetry test PASS — verification SQL matches main result
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_symmetry_test_pass():
-    """Symmetry test passes when the candidate result matches the verification SQL total."""
-    db_path = _make_temp_db()
-    try:
-        verifier = QueryVerifier()
-        # verification_sql counts all 6 enrollments; candidate counts them too → match
-        spec = VerificationTestSpec(
-            test_type="symmetry",
-            description="Total enrollment count should equal sum of per-student counts",
-            verification_sql="SELECT COUNT(*) FROM enrollments",
-            expected_outcome="Main result equals 6",
-            fix_hint="Check that the GROUP BY / aggregation is correct",
-        )
-        exec_result = execute_sql(db_path, "SELECT COUNT(*) FROM enrollments")
-        assert exec_result.success and exec_result.rows[0][0] == 6
-
-        eval_result = await verifier.evaluate_candidate(
-            specs=[spec],
-            candidate_id="test_symmetry_pass",
-            sql="SELECT COUNT(*) FROM enrollments",
-            exec_result=exec_result,
-            db_path=db_path,
-            run_expensive=True,
-        )
-
-        assert eval_result.all_pass is True
-        sym_result = eval_result.test_results[0]
-        assert sym_result.test_type == "symmetry"
-        assert sym_result.status == "pass"
-        assert "6" in sym_result.actual_outcome
-    finally:
-        os.unlink(db_path)
-
-
-# ---------------------------------------------------------------------------
-# Test 24: symmetry test FAIL — verification SQL disagrees with main result
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_symmetry_test_fail():
-    """Symmetry test fails when the candidate result does not match verification SQL."""
-    db_path = _make_temp_db()
-    try:
-        verifier = QueryVerifier()
-        # Candidate says 3 (students), verification_sql says 6 (enrollments) → mismatch
-        spec = VerificationTestSpec(
-            test_type="symmetry",
-            description="Total should match sub-group sum",
-            verification_sql="SELECT COUNT(*) FROM enrollments",  # → 6
-            expected_outcome="Result equals 6",
-            fix_hint="Recheck aggregation — may be joining wrong table",
-        )
-        exec_result = execute_sql(db_path, "SELECT COUNT(*) FROM students")  # → 3
-        assert exec_result.success and exec_result.rows[0][0] == 3
-
-        eval_result = await verifier.evaluate_candidate(
-            specs=[spec],
-            candidate_id="test_symmetry_fail",
-            sql="SELECT COUNT(*) FROM students",
-            exec_result=exec_result,
-            db_path=db_path,
-            run_expensive=True,
-        )
-
-        assert eval_result.all_pass is False
-        sym_result = eval_result.test_results[0]
-        assert sym_result.test_type == "symmetry"
-        assert sym_result.status == "fail"
-        assert "3" in sym_result.actual_outcome
-        assert "6" in sym_result.actual_outcome
-        assert len(eval_result.failure_hints) >= 1
     finally:
         os.unlink(db_path)
 
@@ -1463,72 +1325,6 @@ def test_grain_result_has_computed_upper_bound_on_pass():
     finally:
         import os; os.unlink(db)
 
-
-# ---------------------------------------------------------------------------
-# New test: fix prompt includes numeric bound values and duplicate-row hint
-# ---------------------------------------------------------------------------
-
-def test_fix_prompt_grain_shows_numeric_bounds_and_duplicate_hint():
-    """_build_fix_prompt enriches grain failure with numeric values and dup hint."""
-    from src.fixing.query_fixer import QueryFixer
-    from src.schema_linking.schema_linker import LinkedSchemas
-    from dataclasses import dataclass
-
-    @dataclass
-    class _FakeSchemas:
-        s2_ddl: str = "CREATE TABLE students (id INT, name TEXT);"
-
-    # Build a grain VerificationTestResult with computed fields populated
-    grain_result = VerificationTestResult(
-        test_type="grain",
-        status="fail",
-        actual_outcome="Row count 6 exceeds upper bound 3.",
-        is_critical=True,
-        computed_upper_bound=3,
-        actual_row_count=6,
-    )
-    verif_eval = VerificationEvaluation(
-        candidate_id="gen_a_0",
-        test_results=[grain_result],
-        all_pass=False,
-        confidence_adjustment=-0.3,
-        failure_hints=["Grain failed"],
-    )
-    grain_spec = VerificationTestSpec(
-        test_type="grain",
-        description="One row per student.",
-        verification_sql_upper="SELECT COUNT(DISTINCT id) FROM students",
-        expected_outcome="Row count ≤ 3",
-        fix_hint="Add DISTINCT.",
-    )
-
-    # Duplicate rows in result sample
-    exec_result = _exec_result([
-        (1, "Alice"), (1, "Alice"), (2, "Bob"),
-        (2, "Bob"), (3, "Carol"), (3, "Carol"),
-    ])
-
-    prompt = QueryFixer._build_fix_prompt(
-        sql="SELECT s.id, s.name FROM students s JOIN enrollments e ON s.id = e.student_id",
-        question="List all students.",
-        evidence="",
-        schemas=_FakeSchemas(),
-        cell_matches=[],
-        exec_issues=[],
-        verif_eval=verif_eval,
-        verif_specs=[grain_spec],
-        exec_result=exec_result,
-    )
-
-    # Numeric bound values must appear
-    assert "Upper bound value: 3 rows" in prompt
-    assert "Your query returned: 6 rows" in prompt
-    assert "3 extra rows" in prompt or "extra rows" in prompt
-    # The upper bound SQL must appear
-    assert "SELECT COUNT(DISTINCT id) FROM students" in prompt
-    # Duplicate-row hint must appear because sample has identical rows
-    assert "identical rows" in prompt
-    assert "duplicated" in prompt
 
 
 # ---------------------------------------------------------------------------

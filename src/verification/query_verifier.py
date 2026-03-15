@@ -61,12 +61,8 @@ from src.llm.base import ToolParam, sanitize_prompt_text
 
 from src.verification._constants import (  # noqa: F401
     _ALL_TEST_TYPES,
-    _BONUS_ALL_PASS,
     _CHEAP_TESTS,
     _EXPENSIVE_TESTS,
-    _MAX_BONUS,
-    _PENALTY_CRITICAL,
-    _PENALTY_MINOR,
 )
 from src.verification._ordering_helpers import (  # noqa: F401
     _ASC_KEYWORDS,
@@ -540,7 +536,6 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             results.append(result)
 
         all_pass = all(r.status in ("pass", "skip", "error") for r in results)
-        adjustment = self._compute_adjustment(results)
         failure_hints = [
             f"{r.test_type.upper()} TEST FAILED: {r.actual_outcome}  "
             f"Hint: {self._get_hint(r.test_type, specs)}"
@@ -551,7 +546,6 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             candidate_id=candidate_id,
             test_results=results,
             all_pass=all_pass,
-            confidence_adjustment=adjustment,
             failure_hints=failure_hints,
         )
 
@@ -755,29 +749,3 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
                 is_critical=False,
             )
 
-    # ------------------------------------------------------------------
-    # Confidence adjustment
-    # ------------------------------------------------------------------
-
-    def _compute_adjustment(
-        self,
-        results: list[VerificationTestResult],
-    ) -> float:
-        """Compute confidence score adjustment from test results."""
-        if not results:
-            return 0.0
-
-        _CRITICAL = {"grain", "duplicate", "column_alignment"}
-        adjustment = 0.0
-        for r in results:
-            if r.status == "fail":
-                adjustment += _PENALTY_CRITICAL if r.test_type in _CRITICAL else _PENALTY_MINOR
-
-        # Bonus if all non-error tests passed
-        non_error = [r for r in results if r.status != "error"]
-        if non_error and all(r.status in ("pass", "skip") for r in non_error):
-            passed = [r for r in non_error if r.status == "pass"]
-            if passed:
-                adjustment = min(adjustment + _BONUS_ALL_PASS, _MAX_BONUS)
-
-        return adjustment

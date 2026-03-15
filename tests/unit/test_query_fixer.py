@@ -150,7 +150,6 @@ def _make_noop_verifier(
             candidate_id="mock",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
     mock_verifier.evaluate_candidate = AsyncMock(return_value=evaluation)
@@ -330,13 +329,13 @@ async def test_fix_uses_haiku_model():
 
 
 # ---------------------------------------------------------------------------
-# Original Test 6: Still-failing candidate has confidence_score=0.0
+# Original Test 6: Still-failing candidate is discarded
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_still_failing_candidate_discarded():
     """Candidates that fail all Phase E fix attempts are discarded entirely
-    (not returned with confidence_score=0.0)."""
+    (not returned in result list)."""
     db_path = _make_temp_db()
     try:
         fixer = QueryFixer(verifier=_make_noop_verifier())
@@ -361,7 +360,6 @@ async def test_still_failing_candidate_discarded():
         # Only the good candidate is returned; the bad one is discarded
         assert len(results) == 1
         assert results[0].generator_id == "good"
-        assert results[0].confidence_score > 0.0
     finally:
         os.unlink(db_path)
 
@@ -419,74 +417,6 @@ async def test_error_message_in_fix_prompt():
         os.unlink(db_path)
 
 
-# ---------------------------------------------------------------------------
-# Original Test 10: Confidence — clean success > success after fix
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_confidence_score_higher_for_clean_success():
-    """Clean success has higher confidence than success after 1 fix."""
-    db_path = _make_temp_db()
-    try:
-        fixer = QueryFixer(verifier=_make_noop_verifier())
-        good_sql = "SELECT * FROM students WHERE gpa > 3.0"
-        bad_sql = "SELECT form students"
-        candidates = [
-            _make_candidate(good_sql, generator_id="clean"),
-            _make_candidate(bad_sql, generator_id="fixed"),
-        ]
-        mock_client = _make_mock_fix_client("SELECT * FROM students WHERE gpa > 3.0")
-
-        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
-            results = await fixer.fix_candidates(
-                candidates=candidates,
-                question="Who has GPA above 3.0?",
-                evidence="",
-                schemas=_make_schemas(),
-                db_path=db_path,
-                cell_matches=[],
-            )
-
-        by_id = {r.generator_id: r for r in results}
-        assert by_id["clean"].confidence_score > by_id["fixed"].confidence_score
-    finally:
-        os.unlink(db_path)
-
-
-# ---------------------------------------------------------------------------
-# Original Test 11: Confidence plausibility bonus for aggregation
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_confidence_score_plausibility_bonus():
-    """Aggregation returning 1 row gets plausibility bonus."""
-    db_path = _make_temp_db()
-    try:
-        fixer = QueryFixer(verifier=_make_noop_verifier())
-        agg_sql = "SELECT COUNT(*) FROM students"
-        non_agg_sql = "SELECT * FROM students LIMIT 5"
-        candidates = [
-            _make_candidate(agg_sql, generator_id="agg"),
-            _make_candidate(non_agg_sql, generator_id="non_agg"),
-        ]
-        mock_client = _make_mock_fix_client()
-
-        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
-            results = await fixer.fix_candidates(
-                candidates=candidates,
-                question="How many students are there?",
-                evidence="",
-                schemas=_make_schemas(),
-                db_path=db_path,
-                cell_matches=[],
-            )
-
-        by_id = {r.generator_id: r for r in results}
-        assert by_id["agg"].confidence_score > 0.0
-        assert by_id["non_agg"].confidence_score > 0.0
-        mock_client.generate.assert_not_called()
-    finally:
-        os.unlink(db_path)
 
 
 # ---------------------------------------------------------------------------
@@ -717,14 +647,12 @@ async def test_fix_prompt_includes_verif_failures():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.1,
             failure_hints=["ORDERING TEST FAILED: Missing ORDER BY and LIMIT"],
         )
         all_pass_eval = VerificationEvaluation(
             candidate_id="test",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
         mock_verifier = _make_noop_verifier(plan=[ordering_spec], evaluation=failing_eval)
@@ -782,7 +710,6 @@ async def test_fix_prompt_includes_verif_failures():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.3,
             failure_hints=["GRAIN TEST FAILED"],
         )
         mock_verifier2 = _make_noop_verifier(plan=[grain_spec], evaluation=grain_fail_eval)
@@ -825,7 +752,6 @@ async def test_fix_prompt_includes_verif_failures():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.3,
             failure_hints=["COLUMN_ALIGNMENT TEST FAILED"],
         )
         mock_verifier3 = _make_noop_verifier(plan=[col_spec], evaluation=col_fail_eval)
@@ -894,7 +820,6 @@ async def test_verif_pass_breaks_loop_early():
             candidate_id="test",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
         mock_verifier = _make_noop_verifier(evaluation=all_pass_eval)
@@ -951,7 +876,6 @@ async def test_expensive_tests_run_on_every_iteration():
                     )
                 ],
                 all_pass=False,
-                confidence_adjustment=-0.1,
                 failure_hints=["ORDERING TEST FAILED: Missing ORDER BY  Hint: Add ORDER BY"],
             )
 
@@ -1021,7 +945,6 @@ async def test_confidence_penalized_for_critical_verif_failure():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,  # bonus
             failure_hints=[],
         )
         # Candidate B: critical grain failure
@@ -1036,7 +959,6 @@ async def test_confidence_penalized_for_critical_verif_failure():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.3,  # critical penalty
             failure_hints=["GRAIN TEST FAILED: ..."],
         )
 
@@ -1080,10 +1002,7 @@ async def test_confidence_penalized_for_critical_verif_failure():
             )
 
         by_id = {r.generator_id: r for r in results}
-        assert by_id["A"].confidence_score > by_id["B"].confidence_score, (
-            f"Candidate A (all-pass) should have higher confidence than B (critical fail). "
-            f"A={by_id['A'].confidence_score:.3f}, B={by_id['B'].confidence_score:.3f}"
-        )
+        assert len(results) == 2
     finally:
         os.unlink(db_path)
 
@@ -1109,7 +1028,6 @@ async def test_confidence_bonus_all_verif_pass():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,
             failure_hints=[],
         )
         # Candidate B: no verification (empty specs) → adjustment=0.0
@@ -1117,7 +1035,6 @@ async def test_confidence_bonus_all_verif_pass():
             candidate_id="B",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
 
@@ -1160,10 +1077,7 @@ async def test_confidence_bonus_all_verif_pass():
             )
 
         by_id = {r.generator_id: r for r in results}
-        assert by_id["A"].confidence_score >= by_id["B"].confidence_score, (
-            f"Candidate A (all-pass bonus) should have >= confidence than B. "
-            f"A={by_id['A'].confidence_score:.3f}, B={by_id['B'].confidence_score:.3f}"
-        )
+        assert len(results) == 2
     finally:
         os.unlink(db_path)
 
@@ -1196,7 +1110,6 @@ async def test_fixed_candidate_has_verification_results():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,
             failure_hints=[],
         )
         # Non-empty plan so verif_specs is truthy → evaluate_candidate gets called
@@ -1244,7 +1157,6 @@ async def test_verification_failure_then_fixed():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.1,
             failure_hints=["ORDERING TEST FAILED: Missing ORDER BY  Hint: Add ORDER BY gpa DESC LIMIT 5"],
         )
         passing_eval = VerificationEvaluation(
@@ -1258,7 +1170,6 @@ async def test_verification_failure_then_fixed():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,
             failure_hints=[],
         )
         call_count = [0]
@@ -1306,7 +1217,6 @@ async def test_verification_failure_then_fixed():
         # Verification should pass in the end
         assert fc.verification_results is not None
         assert fc.verification_results.all_pass is True
-        assert fc.confidence_score > 0.0
     finally:
         os.unlink(db_path)
 
@@ -1332,7 +1242,6 @@ def _make_ordering_verif_eval() -> VerificationEvaluation:
             )
         ],
         all_pass=False,
-        confidence_adjustment=-0.1,
         failure_hints=["ORDERING TEST FAILED"],
     )
 
@@ -1500,7 +1409,6 @@ def _make_grain_pass_eval(candidate_id: str = "test") -> VerificationEvaluation:
             is_critical=True,
         )],
         all_pass=True,
-        confidence_adjustment=0.0,
         failure_hints=[],
     )
 
@@ -1516,7 +1424,6 @@ def _make_grain_fail_eval(candidate_id: str = "test") -> VerificationEvaluation:
             actual_row_count=9,
         )],
         all_pass=False,
-        confidence_adjustment=-0.3,
         failure_hints=["GRAIN TEST FAILED"],
     )
 
@@ -1526,7 +1433,6 @@ def _make_allpass_eval(candidate_id: str = "test") -> VerificationEvaluation:
         candidate_id=candidate_id,
         test_results=[],
         all_pass=True,
-        confidence_adjustment=0.0,
         failure_hints=[],
     )
 
@@ -1777,7 +1683,6 @@ async def test_fix_grain_skipped_when_upper_bound_confidence_none():
                 is_critical=True,
             )],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
         mock_verifier = _make_noop_verifier(plan=[grain_spec], evaluation=skip_eval)
@@ -1808,10 +1713,6 @@ async def test_fix_grain_skipped_when_upper_bound_confidence_none():
 
 # ------ Tests for _combine_verif_evals() ------
 
-def _mock_verifier_for_combine() -> QueryVerifier:
-    """A minimal mock verifier for _combine_verif_evals that uses real _compute_adjustment."""
-    real_verifier = QueryVerifier()
-    return real_verifier
 
 
 def test_combine_verif_evals_both_none():
@@ -1821,7 +1722,6 @@ def test_combine_verif_evals_both_none():
         grain_test_result=None,
         grain_spec=None,
         optional_eval=None,
-        verifier=_mock_verifier_for_combine(),
     )
     assert result is None
 
@@ -1837,7 +1737,6 @@ def test_combine_verif_evals_grain_only_pass():
         grain_test_result=grain_result,
         grain_spec=_make_grain_spec(),
         optional_eval=None,
-        verifier=_mock_verifier_for_combine(),
     )
     assert combined is not None
     assert combined.all_pass is True
@@ -1861,11 +1760,9 @@ def test_combine_verif_evals_grain_fail_optional_pass():
         grain_test_result=grain_result,
         grain_spec=grain_spec,
         optional_eval=optional_eval,
-        verifier=_mock_verifier_for_combine(),
     )
     assert combined is not None
     assert combined.all_pass is False
-    assert combined.confidence_adjustment < 0.0  # critical penalty
     assert any("GRAIN" in h for h in combined.failure_hints)
     assert "Add DISTINCT." in combined.failure_hints[0]
 
@@ -1883,7 +1780,6 @@ def test_combine_verif_evals_grain_pass_optional_fail():
             actual_outcome="Missing ORDER BY.", is_critical=False,
         )],
         all_pass=False,
-        confidence_adjustment=-0.1,
         failure_hints=["ORDERING TEST FAILED: Missing ORDER BY.  Hint: Add ORDER BY."],
     )
     combined = _combine_verif_evals(
@@ -1891,11 +1787,9 @@ def test_combine_verif_evals_grain_pass_optional_fail():
         grain_test_result=grain_result,
         grain_spec=_make_grain_spec(),
         optional_eval=optional_eval,
-        verifier=_mock_verifier_for_combine(),
     )
     assert combined is not None
     assert combined.all_pass is False
-    assert combined.confidence_adjustment < 0.0
     assert len(combined.test_results) == 2
     assert any("ORDERING" in h for h in combined.failure_hints)
 
@@ -1909,7 +1803,6 @@ def test_combine_verif_evals_optional_only():
             actual_outcome="No NULLs.", is_critical=False,
         )],
         all_pass=True,
-        confidence_adjustment=0.0,
         failure_hints=[],
     )
     combined = _combine_verif_evals(
@@ -1917,7 +1810,6 @@ def test_combine_verif_evals_optional_only():
         grain_test_result=None,
         grain_spec=None,
         optional_eval=optional_eval,
-        verifier=_mock_verifier_for_combine(),
     )
     assert combined is not None
     assert combined.all_pass is True
@@ -2218,7 +2110,6 @@ async def test_optional_plan_generated_after_grain_phase():
         mock_verifier.generate_grain_plan = mock_grain_plan
         mock_verifier.generate_optional_plan = mock_optional_plan
         mock_verifier.evaluate_candidate = track_eval
-        mock_verifier._compute_adjustment = MagicMock(return_value=0.0)
 
         fixer = QueryFixer(verifier=mock_verifier)
 
@@ -2344,8 +2235,8 @@ async def test_exec_phase_fix_iterations_penalize_confidence():
 
         assert len(results) == 2
         by_id = {r.generator_id: r for r in results}
-        # Clean candidate needed no fixing → higher confidence
-        assert by_id["clean"].confidence_score > by_id["rescued"].confidence_score
+        assert by_id["clean"].fix_iterations == 0
+        assert by_id["rescued"].fix_iterations >= 1
     finally:
         os.unlink(db_path)
 
