@@ -94,12 +94,12 @@ def make_mock_client(response: LLMResponse | None = None) -> AsyncMock:
 
 
 # ---------------------------------------------------------------------------
-# Test 1: Returns exactly 4 SQLCandidate objects
+# Test 1: Returns exactly 2 SQLCandidate objects (A1, A4)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_generates_4_candidates(schemas, grounding):
-    """Returns exactly 4 SQLCandidate objects with no error flags when LLM returns valid SQL."""
+async def test_generates_2_candidates(schemas, grounding):
+    """Returns exactly 2 SQLCandidate objects with no error flags when LLM returns valid SQL."""
     mock_client = make_mock_client()
 
     with patch("src.generation.reasoning_generator.get_client", return_value=mock_client):
@@ -111,19 +111,19 @@ async def test_generates_4_candidates(schemas, grounding):
             grounding=grounding,
         )
 
-    assert len(candidates) == 4, f"Expected 4 candidates, got {len(candidates)}"
+    assert len(candidates) == 2, f"Expected 2 candidates, got {len(candidates)}"
     for c in candidates:
         assert isinstance(c, SQLCandidate)
         assert not c.error_flag, f"Unexpected error_flag=True on candidate {c.generator_id}"
 
 
 # ---------------------------------------------------------------------------
-# Test 2: Candidates have different schemas (2 S1, 2 S2)
+# Test 2: Candidates have different schemas (1 S1, 1 S2)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_candidates_have_different_schemas(schemas, grounding):
-    """2 candidates have schema_used='s1' and 2 have schema_used='s2'."""
+    """1 candidate has schema_used='s1' (A1) and 1 has schema_used='s2' (A4)."""
     mock_client = make_mock_client()
 
     with patch("src.generation.reasoning_generator.get_client", return_value=mock_client):
@@ -138,8 +138,8 @@ async def test_candidates_have_different_schemas(schemas, grounding):
     s1_candidates = [c for c in candidates if c.schema_used == "s1"]
     s2_candidates = [c for c in candidates if c.schema_used == "s2"]
 
-    assert len(s1_candidates) == 2, f"Expected 2 S1 candidates, got {len(s1_candidates)}"
-    assert len(s2_candidates) == 2, f"Expected 2 S2 candidates, got {len(s2_candidates)}"
+    assert len(s1_candidates) == 1, f"Expected 1 S1 candidate, got {len(s1_candidates)}"
+    assert len(s2_candidates) == 1, f"Expected 1 S2 candidate, got {len(s2_candidates)}"
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +189,7 @@ async def test_extended_thinking_enabled_in_api_call(schemas, grounding):
             grounding=grounding,
         )
 
-    # All 4 calls should have thinking enabled
+    # Both calls should have thinking enabled
     for i, call_args in enumerate(mock_client.generate.call_args_list):
         thinking_arg = call_args.kwargs.get("thinking")
         assert thinking_arg is not None, f"Call {i}: 'thinking' kwarg missing"
@@ -224,9 +224,9 @@ async def test_generator_id_label(schemas, grounding):
             f"generator_id should start with 'reasoning_', got: {c.generator_id!r}"
         )
 
-    # Verify the specific IDs A1-A4
+    # Verify the specific IDs A1, A4
     ids = {c.generator_id for c in candidates}
-    expected_ids = {"reasoning_A1", "reasoning_A2", "reasoning_A3", "reasoning_A4"}
+    expected_ids = {"reasoning_A1", "reasoning_A4"}
     assert ids == expected_ids, f"Expected IDs {expected_ids}, got {ids}"
 
 
@@ -310,7 +310,7 @@ async def test_empty_sql_handling(schemas, grounding):
             grounding=grounding,
         )
 
-    assert len(candidates) == 4
+    assert len(candidates) == 2
     for c in candidates:
         assert c.error_flag is True, f"Expected error_flag=True, got {c.error_flag}"
         assert c.sql == "", f"Expected sql='', got {c.sql!r}"
@@ -348,7 +348,7 @@ async def test_reasoning_trace_captured(schemas, grounding):
 
 @pytest.mark.asyncio
 async def test_concurrent_calls_possible(schemas, grounding):
-    """All 4 generate() calls complete without errors (uses asyncio.gather internally)."""
+    """Both generate() calls complete without errors (uses asyncio.gather internally)."""
     import asyncio
 
     mock_client = make_mock_client()
@@ -374,8 +374,8 @@ async def test_concurrent_calls_possible(schemas, grounding):
             grounding=grounding,
         )
 
-    assert len(candidates) == 4, f"Expected 4 candidates, got {len(candidates)}"
-    assert len(completed_calls) == 4, f"Expected 4 completed calls, got {len(completed_calls)}"
+    assert len(candidates) == 2, f"Expected 2 candidates, got {len(candidates)}"
+    assert len(completed_calls) == 2, f"Expected 2 completed calls, got {len(completed_calls)}"
     # All candidates should be error-free
     for c in candidates:
         assert not c.error_flag, f"Unexpected error_flag=True on candidate {c.generator_id}"

@@ -15,7 +15,7 @@ from src.grounding.context_grounder import GroundingContext
 from src.schema_linking.schema_linker import LinkedSchemas
 from src.generation.base_generator import SQLCandidate
 from src.generation.reasoning_generator import ReasoningGenerator
-from src.generation.standard_generator import StandardAndComplexGenerator
+from src.generation.standard_generator import StandardGenerator
 from src.generation.icl_generator import ICLGenerator
 
 
@@ -119,7 +119,7 @@ def make_mock_client() -> AsyncMock:
 
 @pytest.mark.asyncio
 async def test_all_generators_run_on_real_question(schemas, grounding):
-    """Run all 3 generators concurrently; verify 10-11 total candidates (4+4+3=11)."""
+    """Run all 3 generators concurrently; verify 6 total candidates (2+2+2=6)."""
     mock_client = make_mock_client()
 
     with patch("src.generation.reasoning_generator.get_client", return_value=mock_client), \
@@ -127,7 +127,7 @@ async def test_all_generators_run_on_real_question(schemas, grounding):
          patch("src.generation.icl_generator.get_client", return_value=mock_client):
 
         reasoning_gen = ReasoningGenerator()
-        standard_gen = StandardAndComplexGenerator()
+        standard_gen = StandardGenerator()
         icl_gen = ICLGenerator()
 
         all_batches = await asyncio.gather(
@@ -153,12 +153,9 @@ async def test_all_generators_run_on_real_question(schemas, grounding):
 
         candidates = [c for batch in all_batches for c in batch]
 
-    # 4 (reasoning) + 4 (standard+complex) + 3 (icl) = 11
-    assert 10 <= len(candidates) <= 11, (
-        f"Expected 10-11 total candidates, got {len(candidates)}"
-    )
-    assert len(candidates) == 11, (
-        f"Expected exactly 11 candidates (4+4+3), got {len(candidates)}"
+    # 2 (reasoning) + 2 (standard B1) + 2 (icl) = 6
+    assert len(candidates) == 6, (
+        f"Expected exactly 6 candidates (2+2+2), got {len(candidates)}"
     )
 
 
@@ -176,7 +173,7 @@ async def test_generator_ids_are_unique(schemas, grounding):
          patch("src.generation.icl_generator.get_client", return_value=mock_client):
 
         reasoning_gen = ReasoningGenerator()
-        standard_gen = StandardAndComplexGenerator()
+        standard_gen = StandardGenerator()
         icl_gen = ICLGenerator()
 
         all_batches = await asyncio.gather(
@@ -225,7 +222,7 @@ async def test_candidates_use_both_schema_scopes(schemas, grounding):
          patch("src.generation.icl_generator.get_client", return_value=mock_client):
 
         reasoning_gen = ReasoningGenerator()
-        standard_gen = StandardAndComplexGenerator()
+        standard_gen = StandardGenerator()
         icl_gen = ICLGenerator()
 
         all_batches = await asyncio.gather(
@@ -254,12 +251,12 @@ async def test_candidates_use_both_schema_scopes(schemas, grounding):
     s1_count = sum(1 for c in candidates if c.schema_used == "s1")
     s2_count = sum(1 for c in candidates if c.schema_used == "s2")
 
-    assert s1_count >= 3, (
-        f"Expected at least 3 S1 candidates, got {s1_count}. "
+    assert s1_count >= 2, (
+        f"Expected at least 2 S1 candidates, got {s1_count}. "
         f"IDs: {[(c.generator_id, c.schema_used) for c in candidates]}"
     )
-    assert s2_count >= 3, (
-        f"Expected at least 3 S2 candidates, got {s2_count}. "
+    assert s2_count >= 2, (
+        f"Expected at least 2 S2 candidates, got {s2_count}. "
         f"IDs: {[(c.generator_id, c.schema_used) for c in candidates]}"
     )
 
@@ -287,7 +284,7 @@ async def test_generators_run_concurrently(schemas, grounding):
          patch("src.generation.icl_generator.get_client", return_value=mock_client):
 
         reasoning_gen = ReasoningGenerator()
-        standard_gen = StandardAndComplexGenerator()
+        standard_gen = StandardGenerator()
         icl_gen = ICLGenerator()
 
         # Track which generator finishes
@@ -334,7 +331,7 @@ async def test_generators_run_concurrently(schemas, grounding):
         f"Not all generators completed. Completed: {completed_generators}"
     )
 
-    # All 11 candidates should be present
-    assert len(candidates) == 11, (
-        f"Expected 11 candidates from 3 generators, got {len(candidates)}"
+    # 2 (reasoning) + 2 (standard B1) + 2 (icl) = 6
+    assert len(candidates) == 6, (
+        f"Expected 6 candidates from 3 generators, got {len(candidates)}"
     )

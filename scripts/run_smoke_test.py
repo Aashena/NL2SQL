@@ -83,6 +83,8 @@ from src.schema_linking.schema_linker import link_schema, LinkedSchemas
 from src.generation.reasoning_generator import ReasoningGenerator
 from src.generation.standard_generator import StandardAndComplexGenerator
 from src.generation.icl_generator import ICLGenerator
+from src.generation.review_generator import ReviewGenerator
+from src.generation.semantic_generator import SemanticGenerator
 from src.fixing.query_fixer import QueryFixer, _categorize_error
 from src.selection.adaptive_selector import AdaptiveSelector
 
@@ -126,11 +128,14 @@ _TIMEOUT_SCHEMA_LINKING = 1800
 _TIMEOUT_GEN_REASONING = settings.generator_timeout_s
 _TIMEOUT_GEN_STANDARD = settings.generator_timeout_s
 _TIMEOUT_GEN_ICL = settings.generator_timeout_s
+_TIMEOUT_GEN_REVIEW = settings.generator_timeout_s
+_TIMEOUT_GEN_SEMANTIC = settings.generator_timeout_s
 _TIMEOUT_FIXING = 600
 _TIMEOUT_SELECTION = 600
 _TIMEOUT_TOTAL_SAFETY = (
     _TIMEOUT_GROUNDING + _TIMEOUT_SCHEMA_LINKING
     + max(_TIMEOUT_GEN_REASONING, _TIMEOUT_GEN_STANDARD, _TIMEOUT_GEN_ICL)
+    + max(_TIMEOUT_GEN_REVIEW, _TIMEOUT_GEN_SEMANTIC)
     + _TIMEOUT_FIXING + _TIMEOUT_SELECTION + 60
 )
 
@@ -860,6 +865,85 @@ async def _ops_7_9_body(
         trace["op7"] = op7
 
     # ===================================================================
+    # Op 7.5: Review Generation (E) + Semantic Review (F) — parallel
+    # ===================================================================
+    t0 = time.monotonic()
+    op7_5: dict = {
+        "duration_s": 0.0,
+        "review_count": 0,
+        "semantic_count": 0,
+        "candidates": [],
+        "errors": None,
+    }
+    try:
+        if all_candidates:
+            review_gen = ReviewGenerator()
+            semantic_gen = SemanticGenerator()
+
+            review_semantic_results = await asyncio.gather(
+                _run_gen_with_timeout(
+                    review_gen.generate(
+                        candidates=all_candidates,
+                        question=question, evidence=evidence,
+                        schemas=linked_schemas, db_path=db_path,
+                    ),
+                    _TIMEOUT_GEN_REVIEW, "review",
+                ),
+                _run_gen_with_timeout(
+                    semantic_gen.generate(
+                        candidates=all_candidates,
+                        question=question, evidence=evidence,
+                        schemas=linked_schemas, db_path=db_path,
+                    ),
+                    _TIMEOUT_GEN_SEMANTIC, "semantic",
+                ),
+                return_exceptions=True,
+            )
+
+            review_cands = review_semantic_results[0] if not isinstance(review_semantic_results[0], Exception) else []
+            semantic_cands = review_semantic_results[1] if not isinstance(review_semantic_results[1], Exception) else []
+
+            gen75_errors = []
+            for name, res in [("review", review_semantic_results[0]), ("semantic", review_semantic_results[1])]:
+                if isinstance(res, Exception):
+                    gen75_errors.append(f"{name}: {type(res).__name__}: {res}")
+
+            all_candidates.extend(review_cands)
+            all_candidates.extend(semantic_cands)
+
+            op7_5["review_count"] = len(review_cands)
+            op7_5["semantic_count"] = len(semantic_cands)
+            op7_5["candidates"] = [
+                {
+                    "generator_id": c.generator_id,
+                    "schema_used": c.schema_used,
+                    "schema_format": c.schema_format,
+                    "sql": c.sql[:500] if c.sql else "",
+                    "error_flag": c.error_flag,
+                }
+                for c in list(review_cands) + list(semantic_cands)
+            ]
+            if gen75_errors:
+                op7_5["errors"] = "; ".join(gen75_errors)
+                if not trace["error_stage"]:
+                    trace["error_stage"] = "op7_5"
+
+            logger.info(
+                "  [Op7.5] review=%d, semantic=%d (total now %d)",
+                len(review_cands), len(semantic_cands), len(all_candidates),
+            )
+
+    except Exception as exc:
+        op7_5["errors"] = f"{type(exc).__name__}: {exc}"
+        if not trace["error_stage"]:
+            trace["error_stage"] = "op7_5"
+        logger.error("  [Op7.5] FAILED: %s", exc)
+        logger.debug(traceback.format_exc())
+    finally:
+        op7_5["duration_s"] = round(time.monotonic() - t0, 3)
+        trace["op7_5"] = op7_5
+
+    # ===================================================================
     # Op 8: Query Fixer
     # ===================================================================
     t0 = time.monotonic()
@@ -919,7 +1003,7 @@ async def _ops_7_9_body(
                         _categorize_error(fc.execution_result.error, fc.execution_result.is_empty)
                         if fc.fix_iterations > 0 else None
                     ),
-                    "confidence": round(fc.confidence_score, 4),
+                    "confidence": None,
                     "execution_success": fc.execution_result.success,
                     "is_empty": fc.execution_result.is_empty,
                     "row_count": (
@@ -981,7 +1065,7 @@ async def _ops_7_9_body(
                     "generator_id": fc.generator_id,
                     "is_oracle_correct": is_oracle_correct,
                     "final_fix_iterations": fc.fix_iterations,
-                    "final_confidence": round(fc.confidence_score, 4),
+                    "final_confidence": None,
                     "broke_early": fc.fix_iterations == 0,
                     "iterations": fc.iteration_trace,
                     "final_exec_success": fc.execution_result.success,
@@ -992,10 +1076,6 @@ async def _ops_7_9_body(
                     ),
                     "final_verif_all_pass": (
                         final_verif.all_pass if final_verif else None
-                    ),
-                    "final_verif_confidence_adjustment": (
-                        round(final_verif.confidence_adjustment, 4)
-                        if final_verif else None
                     ),
                     "final_verif_test_results": (
                         [
@@ -1198,8 +1278,8 @@ async def _ops_7_9_body(
             op9["error"] = f"timeout after {_TIMEOUT_SELECTION}s"
             if not trace["error_stage"]:
                 trace["error_stage"] = "op9_timeout"
-            logger.error("  [Op9] TIMEOUT — using best-confidence fallback")
-            best = max(fixed_candidates, key=lambda fc: fc.confidence_score)
+            logger.error("  [Op9] TIMEOUT — using fallback (fewest fix iterations)")
+            best = min(fixed_candidates, key=lambda fc: (not fc.execution_result.success, fc.fix_iterations))
             trace["predicted_sql"] = best.final_sql or ""
             trace["selection_method"] = "fallback_timeout"
         except Exception as exc:
@@ -1209,7 +1289,7 @@ async def _ops_7_9_body(
             logger.error("  [Op9] FAILED: %s", exc)
             logger.debug(traceback.format_exc())
             if fixed_candidates:
-                best = max(fixed_candidates, key=lambda fc: fc.confidence_score)
+                best = min(fixed_candidates, key=lambda fc: (not fc.execution_result.success, fc.fix_iterations))
                 trace["predicted_sql"] = best.final_sql or ""
                 trace["selection_method"] = "fallback_exception"
     else:

@@ -846,9 +846,9 @@ async def process_question(
             result_record["stages"]["selection"]["error"] = err_msg
             if result_record["error_stage"] is None:
                 result_record["error_stage"] = "selection_timeout"
-            logger.error("  [Selection] TIMEOUT after %ds — falling back to best confidence", _TIMEOUT_SELECTION)
-            # Fallback: pick highest-confidence candidate
-            best = max(fixed_candidates, key=lambda c: c.confidence_score)
+            logger.error("  [Selection] TIMEOUT after %ds — falling back (fewest fix iterations)", _TIMEOUT_SELECTION)
+            # Fallback: pick candidate with fewest fix iterations
+            best = min(fixed_candidates, key=lambda c: (not c.execution_result.success, c.fix_iterations))
             result_record["final_sql"] = best.final_sql
             result_record["stages"]["selection"]["method"] = "fallback_timeout"
         except Exception as exc:
@@ -858,9 +858,9 @@ async def process_question(
                 result_record["error_stage"] = "selection"
             logger.error("  [Selection] FAILED: %s", err_msg)
             logger.debug(traceback.format_exc())
-            # Fallback: pick highest-confidence candidate
+            # Fallback: pick candidate with fewest fix iterations
             if fixed_candidates:
-                best = max(fixed_candidates, key=lambda c: c.confidence_score)
+                best = min(fixed_candidates, key=lambda c: (not c.execution_result.success, c.fix_iterations))
                 result_record["final_sql"] = best.final_sql
                 result_record["stages"]["selection"]["method"] = "fallback_exception"
     else:

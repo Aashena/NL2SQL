@@ -1,14 +1,12 @@
 """
 Op 7A: Reasoning Generator — uses extended thinking for deeper analysis.
 
-Produces 4 SQLCandidate objects (A1-A4):
+Produces 2 SQLCandidate objects:
 - A1: S1 DDL, minimal prompt
-- A2: S1 DDL, step-by-step prompt
-- A3: S2 DDL, minimal prompt
 - A4: S2 DDL, step-by-step prompt
 
-Diversity via prompt variation (extended thinking forces temperature=1 internally).
-All 4 calls run concurrently via asyncio.gather().
+Diversity via schema variation + prompt variation (extended thinking forces temperature=1 internally).
+Both calls run concurrently via asyncio.gather().
 """
 from __future__ import annotations
 
@@ -52,7 +50,7 @@ class ReasoningGenerator:
         schemas: "LinkedSchemas",
         grounding: "GroundingContext",
     ) -> list[SQLCandidate]:
-        """Generate 4 candidates concurrently (A1-A4)."""
+        """Generate 2 candidates concurrently (A1, A4)."""
         budget_tokens = self._get_budget_tokens(schemas)
 
         tasks = [
@@ -60,26 +58,6 @@ class ReasoningGenerator:
                 candidate_id="A1",
                 schema_used="s1",
                 ddl_schema=schemas.s1_ddl,
-                question=question,
-                evidence=evidence,
-                cell_matches=grounding.matched_cells,
-                budget_tokens=budget_tokens,
-                use_step_by_step=False,
-            ),
-            self._generate_one(
-                candidate_id="A2",
-                schema_used="s1",
-                ddl_schema=schemas.s1_ddl,
-                question=question,
-                evidence=evidence,
-                cell_matches=grounding.matched_cells,
-                budget_tokens=budget_tokens,
-                use_step_by_step=True,
-            ),
-            self._generate_one(
-                candidate_id="A3",
-                schema_used="s2",
-                ddl_schema=schemas.s2_ddl,
                 question=question,
                 evidence=evidence,
                 cell_matches=grounding.matched_cells,

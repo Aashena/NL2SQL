@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     #
     # model_fast:      lightweight tasks — field summarization, keyword extraction,
     #                  query fixing, pairwise selection, Generator B1
-    # model_powerful:  complex reasoning — schema linking, Generator B2, Generator C (ICL)
+    # model_powerful:  complex reasoning — schema linking, Generator C (ICL)
     # model_reasoning: extended thinking — Generator A
     model_fast: str = ""
     model_powerful: str = ""

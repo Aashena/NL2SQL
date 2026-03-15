@@ -281,7 +281,7 @@ async def ground_context(
     # model load writes to a broken stdout/stderr pipe. Log as CRITICAL so it
     # surfaces clearly; downstream stages continue with empty few-shot context.
     try:
-        few_shot_examples = example_store.query(question, db_id=db_id, top_k=8)
+        few_shot_examples = example_store.query(question, db_id=db_id, top_k=10)
     except OSError as exc:
         logger.critical(
             "ExampleStore.query() OS error (broken pipe?): %s — "

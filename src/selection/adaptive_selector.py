@@ -10,7 +10,7 @@ Steps:
   9.2 — Fast path (unanimous): return shortest SQL, 0 API calls.
   9.3 — Representative selection: 1 per cluster, sorted by size then generator rank.
   9.4 — Pairwise tournament: C(m,2) comparisons via asyncio.gather().
-  9.5 — Final selection: argmax wins; tiebreakers: cluster size, generator rank.
+  9.5 — Final selection: majority voting (cluster size + tournament bonus); tiebreaker: tournament wins, generator rank.
   9.6 — Fallback: if <2 executable candidates, return best-ranked candidate by generator rank.
 """
 from __future__ import annotations
@@ -44,6 +44,7 @@ class SelectionResult:
     tournament_wins: dict        # generator_id → win count
     cluster_count: int
     candidates_evaluated: int
+    cluster_votes: dict = field(default_factory=dict)  # generator_id → total votes (size + bonus)
 
 
 # ---------------------------------------------------------------------------
@@ -55,19 +56,22 @@ def _generator_rank(generator_id: str) -> int:
     Lower number = higher priority (better generator).
 
     Ranking:
-      0 — reasoning_A*  (starts with "reasoning")
-      1 — complex_B2* / standard_B2* / *B2* (contains "B2" or starts with "complex")
+      0 — semantic generators
+      1 — review generators
       2 — icl_C*        (starts with "icl")
-      3 — standard_B1*  (starts with "standard") — lowest
+      3 — reasoning_A*  (starts with "reasoning")
+      4 — standard_B1*  (starts with "standard") — lowest
     """
     gid = generator_id.lower()
-    if gid.startswith("reasoning"):
+    if gid.startswith("semantic"):
         return 0
-    if "b2" in gid or gid.startswith("complex"):
+    if gid.startswith("review"):
         return 1
     if gid.startswith("icl"):
         return 2
-    return 3  # standard B1 or unknown
+    if gid.startswith("reasoning"):
+        return 3
+    return 4  # standard B1 or unknown
 
 
 # ---------------------------------------------------------------------------
@@ -537,22 +541,58 @@ class AdaptiveSelector:
             if winner_id and winner_id in wins:
                 wins[winner_id] += 1
 
-        # Step 9.5: Final selection
-        # Winner = argmax wins; tiebreakers: cluster size, generator rank
-        def _final_sort_key(rep_tuple):
+        # Step 9.5: Final selection — majority voting with tournament bonus
+        #
+        # 1. Find tournament winner (rep with max pairwise wins)
+        # 2. Each cluster gets votes = cluster_size
+        # 3. Tournament winner's cluster gets +1 bonus vote
+        # 4. Cluster with most total votes wins (majority voting)
+        # 5. Return best candidate from winning cluster
+
+        # 9.5.1 — Determine tournament winner
+        def _tournament_sort_key(rep_tuple):
             ck, cand, result, size = rep_tuple
             gen_wins = wins.get(cand.generator_id, 0)
-            # Sort descending by wins, then cluster size, then generator rank
             return (-gen_wins, -size, _generator_rank(cand.generator_id))
 
-        representatives.sort(key=_final_sort_key)
-        winner_tuple = representatives[0]
-        _, winner_cand, _, winner_cluster_size = winner_tuple
+        tournament_sorted = sorted(representatives, key=_tournament_sort_key)
+        tournament_winner_ck = tournament_sorted[0][0]
+
+        # 9.5.2 — Build cluster votes: cluster_key → total votes (= cluster size)
+        cluster_votes_by_key: dict[str, int] = {}
+        for ck, cand, result, size in representatives:
+            cluster_votes_by_key[ck] = size
+
+        # 9.5.3 — Add +1 bonus to tournament winner's cluster
+        cluster_votes_by_key[tournament_winner_ck] += 1
+
+        # 9.5.4 — Find majority winner (cluster with most votes)
+        def _majority_sort_key(rep_tuple):
+            ck, cand, result, size = rep_tuple
+            total_votes = cluster_votes_by_key[ck]
+            gen_wins = wins.get(cand.generator_id, 0)
+            return (-total_votes, -gen_wins, _generator_rank(cand.generator_id))
+
+        majority_sorted = sorted(representatives, key=_majority_sort_key)
+        majority_winner_ck = majority_sorted[0][0]
+
+        # 9.5.5 — Pick best candidate from winning cluster
+        winning_members = clusters[majority_winner_ck]
+        best_cand = min(
+            winning_members,
+            key=lambda cr: (len(cr[0].final_sql), _generator_rank(cr[0].generator_id)),
+        )[0]
+
+        # Build cluster_votes dict keyed by representative generator_id
+        cluster_votes_debug: dict[str, int] = {}
+        for ck, cand, result, size in representatives:
+            cluster_votes_debug[cand.generator_id] = cluster_votes_by_key[ck]
 
         return SelectionResult(
-            final_sql=winner_cand.final_sql,
+            final_sql=best_cand.final_sql,
             selection_method="tournament",
             tournament_wins=wins,
             cluster_count=cluster_count,
             candidates_evaluated=len(executable),
+            cluster_votes=cluster_votes_debug,
         )

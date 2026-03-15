@@ -36,8 +36,10 @@ from src.config.settings import settings
 from src.grounding.context_grounder import ground_context, GroundingContext
 from src.schema_linking.schema_linker import link_schema, LinkedSchemas
 from src.generation.reasoning_generator import ReasoningGenerator
-from src.generation.standard_generator import StandardAndComplexGenerator
+from src.generation.standard_generator import StandardGenerator
 from src.generation.icl_generator import ICLGenerator
+from src.generation.review_generator import ReviewGenerator
+from src.generation.semantic_generator import SemanticGenerator
 from src.fixing.query_fixer import QueryFixer
 from src.selection.adaptive_selector import AdaptiveSelector
 
@@ -82,6 +84,7 @@ class PipelineResult:
     candidates_evaluated: int
     generator_wins: dict        # generator_id → win count (from tournament)
     total_cost_estimate: float  # best-effort cost estimate (always 0.0 for now)
+    cluster_votes: dict = field(default_factory=dict)  # generator_id → total votes (majority voting)
 
 
 @dataclass
@@ -105,8 +108,10 @@ class QuestionContext:
 # ---------------------------------------------------------------------------
 
 _reasoning_generator = ReasoningGenerator()
-_standard_generator = StandardAndComplexGenerator()
+_standard_generator = StandardGenerator()
 _icl_generator = ICLGenerator()
+_review_generator = ReviewGenerator()
+_semantic_generator = SemanticGenerator()
 _query_fixer = QueryFixer()
 _adaptive_selector = AdaptiveSelector()
 
@@ -363,12 +368,49 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
     candidates = [c for sublist in gen_results for c in sublist]
     logger.info(
         "[%s] Op 7: %d total candidates generated "
-        "(%d reasoning, %d standard/complex, %d ICL)",
+        "(%d reasoning, %d standard, %d ICL)",
         db_id,
         len(candidates),
         len(gen_results[0]),
         len(gen_results[1]),
         len(gen_results[2]),
+    )
+
+    # -----------------------------------------------------------------------
+    # Op 7.5: Review Generation (Generator E) + Semantic Review (Generator F)
+    #         Both run in parallel on the same candidate pool.
+    # -----------------------------------------------------------------------
+    logger.info("[%s] Op 7.5: Review + Semantic generation (parallel) …", db_id)
+    review_results, semantic_results = await asyncio.gather(
+        _timed_generate(
+            _review_generator.generate(
+                candidates=candidates,
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                db_path=db_path,
+            ),
+            "review",
+        ),
+        _timed_generate(
+            _semantic_generator.generate(
+                candidates=candidates,
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                db_path=db_path,
+            ),
+            "semantic",
+        ),
+    )
+    candidates.extend(review_results)
+    candidates.extend(semantic_results)
+    logger.info(
+        "[%s] Op 7.5: %d review + %d semantic candidates (total now %d)",
+        db_id,
+        len(review_results),
+        len(semantic_results),
+        len(candidates),
     )
 
     # -----------------------------------------------------------------------
@@ -444,4 +486,5 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
         candidates_evaluated=selection.candidates_evaluated,
         generator_wins=selection.tournament_wins,
         total_cost_estimate=0.0,
+        cluster_votes=selection.cluster_votes,
     )

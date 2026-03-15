@@ -284,6 +284,11 @@ async def test_tournament_winner_has_most_wins():
     wins = result.tournament_wins
     max_wins = max(wins.values())
     assert max_wins == 2, f"Winner should have 2 wins, got wins={wins}"
+    # Majority voting: tournament winner's cluster gets 1 + 1 bonus = 2 votes
+    assert result.cluster_votes, "cluster_votes should be populated"
+    assert max(result.cluster_votes.values()) == 2, (
+        f"Tournament winner cluster should have 2 votes (1 size + 1 bonus), got {result.cluster_votes}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -883,3 +888,160 @@ async def test_single_api_call_per_pair():
     assert mock_client.generate.call_count == 1, (
         f"Expected exactly 1 API call for 1 pair, got {mock_client.generate.call_count}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Majority voting tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_majority_voting_largest_cluster_wins_over_tournament():
+    """Large cluster (4 members) wins over tournament winner's small cluster (1 member).
+
+    Cluster A: 4 candidates producing [(1,), (2,)] → 4 votes
+    Cluster B: 1 candidate producing [(99,)]       → 1 + 1 bonus = 2 votes
+    Tournament always picks B. But 4 > 2, so cluster A wins via majority.
+    """
+    rows_large = [(1,), (2,)]
+    rows_small = [(99,)]
+
+    candidates = [
+        _make_candidate("SELECT id FROM t", "reasoning_A1", rows_large),
+        _make_candidate("SELECT id FROM t WHERE id > 0", "reasoning_A2", rows_large),
+        _make_candidate("SELECT id FROM t ORDER BY id", "icl_C1", rows_large),
+        _make_candidate("SELECT id FROM t LIMIT 5", "standard_B1_s1", rows_large),
+        _make_candidate("SELECT 99", "standard_B1_s2", rows_small),
+    ]
+
+    # LLM always picks B (the small cluster's representative)
+    mock_client = _make_mock_client("B")
+
+    with (
+        patch("src.selection.adaptive_selector.execute_sql", side_effect=_patch_execute_sql(candidates)),
+        patch("src.selection.adaptive_selector.get_client", return_value=mock_client),
+    ):
+        selector = AdaptiveSelector()
+        result = await selector.select(
+            candidates=candidates,
+            question="Get ids",
+            evidence="",
+            schemas=_make_schemas(),
+            db_path="/fake/db.sqlite",
+        )
+
+    assert result.selection_method == "tournament"
+    # Large cluster wins despite losing tournament (4 > 2)
+    assert result.final_sql != "SELECT 99", (
+        "Large cluster (4 members) should beat tournament winner's cluster (1 member)"
+    )
+    assert "id" in result.final_sql.lower()
+    assert result.cluster_votes, "cluster_votes should be populated"
+
+
+@pytest.mark.asyncio
+async def test_tournament_bonus_swings_tied_vote():
+    """Two clusters of size 2 each; tournament bonus (+1) breaks the tie.
+
+    Cluster A: 2 candidates → 2 votes + 1 bonus = 3 votes (tournament winner)
+    Cluster B: 2 candidates → 2 votes
+    """
+    rows_a = [(1,), (2,)]
+    rows_b = [(99,)]
+
+    candidates = [
+        _make_candidate("SELECT id FROM t", "reasoning_A1", rows_a),
+        _make_candidate("SELECT id FROM t WHERE 1=1", "reasoning_A2", rows_a),
+        _make_candidate("SELECT 99", "standard_B1_s1", rows_b),
+        _make_candidate("SELECT 99 FROM t", "standard_B1_s2", rows_b),
+    ]
+
+    # LLM always picks A → cluster A's rep is tournament winner
+    mock_client = _make_mock_client("A")
+
+    with (
+        patch("src.selection.adaptive_selector.execute_sql", side_effect=_patch_execute_sql(candidates)),
+        patch("src.selection.adaptive_selector.get_client", return_value=mock_client),
+    ):
+        selector = AdaptiveSelector()
+        result = await selector.select(
+            candidates=candidates,
+            question="Get ids",
+            evidence="",
+            schemas=_make_schemas(),
+            db_path="/fake/db.sqlite",
+        )
+
+    assert result.selection_method == "tournament"
+    # Cluster A wins because of +1 bonus (3 vs 2)
+    assert "id" in result.final_sql.lower(), (
+        f"Tournament bonus should swing the tie to cluster A, got {result.final_sql!r}"
+    )
+    max_votes = max(result.cluster_votes.values())
+    assert max_votes == 3, f"Winner cluster should have 3 votes (2 + 1 bonus), got {max_votes}"
+
+
+@pytest.mark.asyncio
+async def test_tournament_winner_cluster_already_has_majority():
+    """Tournament winner's cluster also has majority — still wins (3+1=4 vs 1).
+
+    Cluster A: 3 candidates → 3 + 1 bonus = 4 votes
+    Cluster B: 1 candidate  → 1 vote
+    """
+    rows_a = [(1,), (2,)]
+    rows_b = [(99,)]
+
+    candidates = [
+        _make_candidate("SELECT id FROM t", "reasoning_A1", rows_a),
+        _make_candidate("SELECT id FROM t ORDER BY id", "icl_C1", rows_a),
+        _make_candidate("SELECT id FROM t WHERE 1=1", "standard_B1_s1", rows_a),
+        _make_candidate("SELECT 99", "standard_B1_s2", rows_b),
+    ]
+
+    mock_client = _make_mock_client("A")
+
+    with (
+        patch("src.selection.adaptive_selector.execute_sql", side_effect=_patch_execute_sql(candidates)),
+        patch("src.selection.adaptive_selector.get_client", return_value=mock_client),
+    ):
+        selector = AdaptiveSelector()
+        result = await selector.select(
+            candidates=candidates,
+            question="Get ids",
+            evidence="",
+            schemas=_make_schemas(),
+            db_path="/fake/db.sqlite",
+        )
+
+    assert result.selection_method == "tournament"
+    assert "id" in result.final_sql.lower()
+    max_votes = max(result.cluster_votes.values())
+    assert max_votes == 4, f"Expected 4 votes (3 size + 1 bonus), got {max_votes}"
+
+
+@pytest.mark.asyncio
+async def test_single_member_cluster_tournament_winner_gets_two_votes():
+    """A size-1 cluster that wins tournament gets 1+1=2 votes."""
+    candidates = [
+        _make_candidate("SELECT 1", "reasoning_A1", [(1,)]),
+        _make_candidate("SELECT 2", "standard_B1_s1", [(2,)]),
+    ]
+
+    mock_client = _make_mock_client("A")
+
+    with (
+        patch("src.selection.adaptive_selector.execute_sql", side_effect=_patch_execute_sql(candidates)),
+        patch("src.selection.adaptive_selector.get_client", return_value=mock_client),
+    ):
+        selector = AdaptiveSelector()
+        result = await selector.select(
+            candidates=candidates,
+            question="Get data",
+            evidence="",
+            schemas=_make_schemas(),
+            db_path="/fake/db.sqlite",
+        )
+
+    assert result.selection_method == "tournament"
+    # reasoning_A1 wins tournament → its cluster gets 1 + 1 = 2 votes
+    assert result.cluster_votes.get("reasoning_A1") == 2
+    assert result.cluster_votes.get("standard_B1_s1") == 1
