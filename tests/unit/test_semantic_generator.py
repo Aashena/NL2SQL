@@ -68,15 +68,19 @@ def _make_exec_result(
     rows: list | None = None,
     success: bool = True,
     error: str | None = None,
+    column_names: list[str] | None = None,
 ) -> ExecutionResult:
     if rows is None:
         rows = [(1,), (2,)]
+    if column_names is None:
+        column_names = []
     return ExecutionResult(
         success=success,
         rows=rows,
         error=error,
         execution_time=0.01,
         is_empty=len(rows) == 0 if success else False,
+        column_names=column_names,
     )
 
 
@@ -532,6 +536,91 @@ class TestSemanticGeneratorResponseSchema:
         assert len(system_blocks) == 2
         assert schemas.s2_ddl in system_blocks[1].text
         assert system_blocks[1].cache is True
+
+
+class TestSemanticGeneratorExecutionPreview:
+    """Verify that execution result preview is included in the LLM prompt."""
+
+    @pytest.mark.asyncio
+    async def test_success_preview_in_prompt(self, generator, schemas):
+        """Successful execution result rows should appear in the user message."""
+        candidates = [_make_candidate("SELECT id, gpa FROM students", "reasoning_A1")]
+        exec_result = _make_exec_result(
+            rows=[(1, 3.5), (2, 3.8)],
+            column_names=["id", "gpa"],
+        )
+        semantic_resp = _make_semantic_response(semantics_aligned=True)
+        mock_client = _make_mock_client(semantic_resp)
+
+        with (
+            patch("src.generation.semantic_generator.execute_sql", return_value=exec_result),
+            patch("src.generation.semantic_generator.get_client", return_value=mock_client),
+        ):
+            await generator.generate(
+                candidates=candidates,
+                question="List students",
+                evidence="",
+                schemas=schemas,
+                db_path="/fake/db.sqlite",
+            )
+
+        user_msg = mock_client.generate.call_args.kwargs["messages"][0]["content"]
+        assert "## Execution Result Preview" in user_msg
+        assert "2 row(s)" in user_msg
+        assert "| id | gpa |" in user_msg
+        assert "3.5" in user_msg
+
+    @pytest.mark.asyncio
+    async def test_failed_execution_preview_in_prompt(self, generator, schemas):
+        """Failed execution should show the error in the prompt."""
+        candidates = [_make_candidate("SELECT bad FROM nowhere", "reasoning_A1")]
+        exec_result = _make_exec_result(
+            rows=[], success=False, error="no such table: nowhere"
+        )
+        semantic_resp = _make_semantic_response(
+            semantics_aligned=False,
+            correct_sql="SELECT id FROM students",
+        )
+        mock_client = _make_mock_client(semantic_resp)
+
+        with (
+            patch("src.generation.semantic_generator.execute_sql", return_value=exec_result),
+            patch("src.generation.semantic_generator.get_client", return_value=mock_client),
+        ):
+            await generator.generate(
+                candidates=candidates,
+                question="List students",
+                evidence="",
+                schemas=schemas,
+                db_path="/fake/db.sqlite",
+            )
+
+        user_msg = mock_client.generate.call_args.kwargs["messages"][0]["content"]
+        assert "failed with error" in user_msg
+        assert "no such table" in user_msg
+
+    @pytest.mark.asyncio
+    async def test_empty_result_preview_in_prompt(self, generator, schemas):
+        """Empty result set should be indicated in the prompt."""
+        candidates = [_make_candidate("SELECT id FROM students WHERE id = 9999", "reasoning_A1")]
+        exec_result = _make_exec_result(rows=[], success=True)
+        semantic_resp = _make_semantic_response(semantics_aligned=True)
+        mock_client = _make_mock_client(semantic_resp)
+
+        with (
+            patch("src.generation.semantic_generator.execute_sql", return_value=exec_result),
+            patch("src.generation.semantic_generator.get_client", return_value=mock_client),
+        ):
+            await generator.generate(
+                candidates=candidates,
+                question="List students",
+                evidence="",
+                schemas=schemas,
+                db_path="/fake/db.sqlite",
+            )
+
+        user_msg = mock_client.generate.call_args.kwargs["messages"][0]["content"]
+        assert "0 rows" in user_msg
 
 
 class TestSemanticGeneratorReasoningTrace:

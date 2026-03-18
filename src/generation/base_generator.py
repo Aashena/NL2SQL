@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from src.data.database import ExecutionResult
 
 
 @dataclass
@@ -158,5 +161,84 @@ def build_base_prompt(question: str, evidence: str, cell_matches: list) -> str:
         "'carcinogenic' or 'not carcinogenic'). Use IIF(condition, 'YES', 'NO') or "
         "CASE WHEN condition THEN 'YES' ELSE 'NO' END."
     )
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Execution result preview (used by review & semantic generators)
+# ---------------------------------------------------------------------------
+
+_MAX_CELL_WIDTH = 60
+
+
+def _format_cell(value: object) -> str:
+    """Format a single cell value for the preview table."""
+    if value is None:
+        return "NULL"
+    text = str(value)
+    if len(text) > _MAX_CELL_WIDTH:
+        return text[: _MAX_CELL_WIDTH - 3] + "..."
+    return text
+
+
+def format_execution_preview(
+    result: "ExecutionResult",
+    max_rows: int = 5,
+) -> str:
+    """Build a markdown preview of an ExecutionResult for inclusion in LLM prompts.
+
+    Returns a ``## Execution Result Preview`` block with:
+    - A row-count summary line
+    - A markdown table of the first *max_rows* rows (with column headers)
+    - Grounding-evidence framing to guide the LLM
+    """
+    lines: list[str] = ["## Execution Result Preview"]
+
+    # --- Failed execution ---------------------------------------------------
+    if not result.success:
+        lines.append(
+            f"The query failed with error: {result.error}"
+        )
+        return "\n".join(lines)
+
+    # --- Empty result -------------------------------------------------------
+    if result.is_empty or not result.rows:
+        lines.append(
+            "The query executed successfully but returned 0 rows (empty result set)."
+        )
+        return "\n".join(lines)
+
+    # --- Success with rows --------------------------------------------------
+    total = len(result.rows)
+    shown = min(total, max_rows)
+
+    if total <= max_rows:
+        lines.append(f"The query returned {total} row(s).")
+    else:
+        lines.append(
+            f"The query returned {total} row(s). First {shown} rows shown below."
+        )
+
+    lines.append(
+        "Use these results to verify your understanding of the SQL's behavior."
+    )
+    lines.append("")
+
+    # Column headers
+    if result.column_names:
+        headers = result.column_names
+    else:
+        ncols = len(result.rows[0]) if result.rows else 0
+        headers = [f"col_{i + 1}" for i in range(ncols)]
+
+    header_row = "| " + " | ".join(headers) + " |"
+    separator = "| " + " | ".join("---" for _ in headers) + " |"
+    lines.append(header_row)
+    lines.append(separator)
+
+    for row in result.rows[:shown]:
+        cells = [_format_cell(v) for v in row]
+        lines.append("| " + " | ".join(cells) + " |")
 
     return "\n".join(lines)

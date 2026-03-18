@@ -22,7 +22,12 @@ from typing import TYPE_CHECKING, Any
 
 from src.config.settings import settings
 from src.data.database import ExecutionResult, execute_sql
-from src.generation.base_generator import SQLCandidate, clean_sql, validate_sql_syntax
+from src.generation.base_generator import (
+    SQLCandidate,
+    clean_sql,
+    format_execution_preview,
+    validate_sql_syntax,
+)
 from src.llm import CacheableText, LLMError, get_client
 from src.monitoring.fallback_tracker import FallbackEvent, get_tracker
 
@@ -78,14 +83,17 @@ _SEMANTIC_SYSTEM_PREAMBLE = CacheableText(
     text=(
         "You are a database expert performing semantic review of SQL queries.\n"
         "You will be given a database schema, a natural-language question with "
-        "optional evidence, and a student's SQL answer.\n\n"
+        "optional evidence, a student's SQL answer, and the actual execution "
+        "results produced by that SQL.\n\n"
         "Your task:\n"
         "1. Convert the student's SQL into natural language explaining what "
         "exactly the SQL query is doing (its exact semantic behavior).\n"
-        "2. Describe the differences between the SQL's semantic and the "
+        "2. Examine the actual execution results to verify your understanding "
+        "of the SQL's behavior.\n"
+        "3. Describe the differences between the SQL's semantic and the "
         "given question's intent.\n"
-        "3. Decide whether the SQL's semantic and the question are aligned.\n"
-        "4. If they differ, provide the correct SQL that matches the "
+        "4. Decide whether the SQL's semantic and the question are aligned.\n"
+        "5. If they differ, provide the correct SQL that matches the "
         "question's intent."
     ),
     cache=False,
@@ -219,12 +227,13 @@ class SemanticGenerator:
         review_tasks = [
             self._review_candidate(
                 rep_cand=rep_cand,
+                exec_result=rep_result,
                 question=question,
                 evidence=evidence,
                 s2_ddl=schemas.s2_ddl,
                 cluster_index=i,
             )
-            for i, (_, rep_cand, _) in enumerate(representatives)
+            for i, (_, rep_cand, rep_result) in enumerate(representatives)
         ]
         results = await asyncio.gather(*review_tasks, return_exceptions=True)
 
@@ -249,6 +258,7 @@ class SemanticGenerator:
     async def _review_candidate(
         self,
         rep_cand: SQLCandidate,
+        exec_result: ExecutionResult,
         question: str,
         evidence: str,
         s2_ddl: str,
@@ -262,15 +272,19 @@ class SemanticGenerator:
 
         schema_block = CacheableText(text=s2_ddl, cache=True)
 
+        exec_preview = format_execution_preview(exec_result)
+
         user_msg = (
             f"## Question\n{question}\n\n"
             f"## Evidence\n{evidence if evidence else 'None'}\n\n"
             f"## Student's SQL Answer\n```sql\n{rep_cand.sql}\n```\n\n"
+            f"{exec_preview}\n\n"
             "The following database schema and the question was given to a student "
             "and the student has answered the question with the SQL query provided "
             "above.\n\n"
             "First, convert the student's SQL into a natural language explaining "
             "what exactly the student's SQL query is doing (exact semantic). "
+            "Then examine the execution results to verify your understanding. "
             "Then describe the differences between the student's SQL semantic "
             "with the given question and decide whether the provided SQL semantic "
             "is the same as the given question. If the semantics are different, "

@@ -459,7 +459,7 @@ async def _ops_5_6_body(
     linked_schemas: Optional[LinkedSchemas] = None
 
     # Execute gold SQL upfront (cheap local SQLite call; reused for oracle + eval in Phase 2)
-    gold_exec = execute_sql(db_path, gold_sql)
+    gold_exec = execute_sql(db_path, gold_sql, timeout=600.0)
     if not gold_exec.success:
         logger.warning("  [Gold] Gold SQL failed: %s", gold_exec.error)
 
@@ -705,7 +705,7 @@ def _build_verif_plan_entry(spec, db_path: str) -> dict:
         sql_to_run = spec.verification_sql_upper or spec.verification_sql
         if sql_to_run:
             try:
-                vr = execute_sql(db_path, sql_to_run)
+                vr = execute_sql(db_path, sql_to_run, timeout=600.0)
                 if vr.success and vr.rows and isinstance(vr.rows[0][0], (int, float)):
                     upper_bound_value = int(vr.rows[0][0])
             except Exception:
@@ -846,7 +846,7 @@ async def _ops_7_9_body(
             pre_fix_correct = 0
             for cand in all_candidates:
                 if not cand.error_flag and cand.sql:
-                    cand_exec = execute_sql(db_path, cand.sql)
+                    cand_exec = execute_sql(db_path, cand.sql, timeout=600.0)
                     if cand_exec.success and results_match(cand_exec.rows, gold_exec.rows):
                         pre_fix_correct += 1
             trace["oracle_pre_fix"] = pre_fix_correct > 0
@@ -1107,7 +1107,7 @@ async def _ops_7_9_body(
                         iter_oracle = None
                         if sql_full and it_entry.get("exec_success"):
                             try:
-                                iter_exec = execute_sql(db_path, sql_full)
+                                iter_exec = execute_sql(db_path, sql_full, timeout=600.0)
                                 if iter_exec.success:
                                     iter_oracle = results_match(iter_exec.rows, gold_exec.rows)
                             except Exception:
@@ -1316,7 +1316,7 @@ async def _ops_7_9_body(
 
     if final_sql:
         try:
-            pred_result = execute_sql(db_path, final_sql)
+            pred_result = execute_sql(db_path, final_sql, timeout=600.0)
             eval_info["pred_success"] = pred_result.success
             if pred_result.success:
                 eval_info["pred_row_count"] = len(pred_result.rows)

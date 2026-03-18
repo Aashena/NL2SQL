@@ -26,6 +26,7 @@ class ExecutionResult:
     error: Optional[str]
     execution_time: float
     is_empty: bool
+    column_names: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +99,11 @@ def execute_sql(
         try:
             cursor = conn.execute(sql)
             rows = cursor.fetchall()
+            column_names = (
+                [desc[0] for desc in cursor.description]
+                if cursor.description
+                else []
+            )
         except sqlite3.OperationalError as exc:
             # sqlite3 raises OperationalError for both syntax errors and
             # interrupted queries (timeout).
@@ -141,6 +147,7 @@ def execute_sql(
                 ),
                 execution_time=elapsed,
                 is_empty=False,
+                column_names=column_names,
             )
 
         return ExecutionResult(
@@ -149,6 +156,7 @@ def execute_sql(
             error=None,
             execution_time=elapsed,
             is_empty=len(rows) == 0,
+            column_names=column_names,
         )
 
     except Exception as exc:

@@ -19,7 +19,12 @@ from typing import TYPE_CHECKING, Any
 
 from src.config.settings import settings
 from src.data.database import ExecutionResult, execute_sql
-from src.generation.base_generator import SQLCandidate, clean_sql, validate_sql_syntax
+from src.generation.base_generator import (
+    SQLCandidate,
+    clean_sql,
+    format_execution_preview,
+    validate_sql_syntax,
+)
 from src.llm import CacheableText, LLMError, get_client
 from src.monitoring.fallback_tracker import FallbackEvent, get_tracker
 
@@ -61,10 +66,11 @@ _REVIEW_SCHEMA: dict[str, Any] = {
 _REVIEW_SYSTEM_PREAMBLE = CacheableText(
     text=(
         "You are a database expert reviewing SQL queries written by students.\n"
-        "You will be given a database schema, a natural-language question, and "
-        "a student's SQL answer.\n"
+        "You will be given a database schema, a natural-language question, "
+        "a student's SQL answer, and the actual execution results produced "
+        "by that SQL.\n"
         "Analyze whether the SQL correctly addresses the information need "
-        "(the question).\n"
+        "(the question). Use the execution results to verify your analysis.\n"
         "If the SQL is incorrect, provide the correct SQL query based on "
         "your analysis of the schema and the question."
     ),
@@ -199,12 +205,13 @@ class ReviewGenerator:
         review_tasks = [
             self._review_candidate(
                 rep_cand=rep_cand,
+                exec_result=rep_result,
                 question=question,
                 evidence=evidence,
                 s2_ddl=schemas.s2_ddl,
                 cluster_index=i,
             )
-            for i, (_, rep_cand, _) in enumerate(representatives)
+            for i, (_, rep_cand, rep_result) in enumerate(representatives)
         ]
         results = await asyncio.gather(*review_tasks, return_exceptions=True)
 
@@ -229,6 +236,7 @@ class ReviewGenerator:
     async def _review_candidate(
         self,
         rep_cand: SQLCandidate,
+        exec_result: ExecutionResult,
         question: str,
         evidence: str,
         s2_ddl: str,
@@ -242,11 +250,15 @@ class ReviewGenerator:
 
         schema_block = CacheableText(text=s2_ddl, cache=True)
 
+        exec_preview = format_execution_preview(exec_result)
+
         user_msg = (
             f"## Question\n{question}\n\n"
             f"## Evidence\n{evidence if evidence else 'None'}\n\n"
             f"## Student's SQL Answer\n{rep_cand.sql}\n\n"
-            "Analyze the student's SQL query. Determine whether it correctly "
+            f"{exec_preview}\n\n"
+            "Analyze the student's SQL query. Use the execution results to "
+            "verify your analysis. Determine whether it correctly "
             "answers the question based on the database schema provided. "
             "If it does not correctly address the information need, provide "
             "the correct SQL query.\n\n"
