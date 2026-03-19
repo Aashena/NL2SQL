@@ -83,6 +83,8 @@ from src.schema_linking.schema_linker import link_schema, LinkedSchemas
 from src.generation.reasoning_generator import ReasoningGenerator
 from src.generation.standard_generator import StandardAndComplexGenerator
 from src.generation.icl_generator import ICLGenerator
+from src.generation.cot_review_generator import CotReviewGenerator
+from src.generation.decomposition_generator import DecompositionGenerator
 from src.generation.review_generator import ReviewGenerator
 from src.generation.semantic_generator import SemanticGenerator
 from src.fixing.query_fixer import QueryFixer, _categorize_error
@@ -128,6 +130,8 @@ _TIMEOUT_SCHEMA_LINKING = 1800
 _TIMEOUT_GEN_REASONING = settings.generator_timeout_s
 _TIMEOUT_GEN_STANDARD = settings.generator_timeout_s
 _TIMEOUT_GEN_ICL = settings.generator_timeout_s
+_TIMEOUT_GEN_COT_REVIEW = settings.generator_timeout_s
+_TIMEOUT_GEN_DECOMPOSITION = settings.generator_timeout_s
 _TIMEOUT_GEN_REVIEW = settings.generator_timeout_s
 _TIMEOUT_GEN_SEMANTIC = settings.generator_timeout_s
 _TIMEOUT_FIXING = 600
@@ -760,6 +764,8 @@ async def _ops_7_9_body(
         "gen_standard_b1_count": 0,
         "gen_complex_b2_count": 0,
         "gen_icl_count": 0,
+        "gen_cot_review_count": 0,
+        "gen_decomposition_count": 0,
         "error_flag_count": 0,
         "candidates": [],
         "errors": None,
@@ -768,6 +774,8 @@ async def _ops_7_9_body(
         reasoning_gen = ReasoningGenerator()
         standard_gen = StandardAndComplexGenerator()
         icl_gen = ICLGenerator()
+        cot_review_gen = CotReviewGenerator()
+        decomposition_gen = DecompositionGenerator()
 
         gen_results = await asyncio.gather(
             _run_gen_with_timeout(
@@ -791,19 +799,35 @@ async def _ops_7_9_body(
                 ),
                 _TIMEOUT_GEN_ICL, "icl",
             ),
+            _run_gen_with_timeout(
+                cot_review_gen.generate(
+                    question=question, evidence=evidence,
+                    schemas=linked_schemas, grounding=grounding_ctx,
+                ),
+                _TIMEOUT_GEN_COT_REVIEW, "cot_review",
+            ),
+            _run_gen_with_timeout(
+                decomposition_gen.generate(
+                    question=question, evidence=evidence,
+                    schemas=linked_schemas, grounding=grounding_ctx,
+                ),
+                _TIMEOUT_GEN_DECOMPOSITION, "decomposition",
+            ),
             return_exceptions=True,
         )
 
         reasoning_cands = gen_results[0] if not isinstance(gen_results[0], Exception) else []
         standard_cands = gen_results[1] if not isinstance(gen_results[1], Exception) else []
         icl_cands = gen_results[2] if not isinstance(gen_results[2], Exception) else []
+        cot_review_cands = gen_results[3] if not isinstance(gen_results[3], Exception) else []
+        decomposition_cands = gen_results[4] if not isinstance(gen_results[4], Exception) else []
 
         gen_errors = []
-        for name, res in [("reasoning", gen_results[0]), ("standard", gen_results[1]), ("icl", gen_results[2])]:
+        for name, res in [("reasoning", gen_results[0]), ("standard", gen_results[1]), ("icl", gen_results[2]), ("cot_review", gen_results[3]), ("decomposition", gen_results[4])]:
             if isinstance(res, Exception):
                 gen_errors.append(f"{name}: {type(res).__name__}: {res}")
 
-        all_candidates = list(reasoning_cands) + list(standard_cands) + list(icl_cands)
+        all_candidates = list(reasoning_cands) + list(standard_cands) + list(icl_cands) + list(cot_review_cands) + list(decomposition_cands)
 
         op7["gen_reasoning_count"] = len(reasoning_cands)
         op7["gen_standard_b1_count"] = len(
@@ -813,6 +837,8 @@ async def _ops_7_9_body(
             [c for c in standard_cands if c.generator_id.startswith("complex")]
         )
         op7["gen_icl_count"] = len(icl_cands)
+        op7["gen_cot_review_count"] = len(cot_review_cands)
+        op7["gen_decomposition_count"] = len(decomposition_cands)
         op7["total_candidates"] = len(all_candidates)
         op7["error_flag_count"] = sum(1 for c in all_candidates if c.error_flag)
         op7["candidates"] = [
@@ -831,12 +857,14 @@ async def _ops_7_9_body(
                 trace["error_stage"] = "op7"
 
         logger.info(
-            "  [Op7] total=%d (reasoning=%d, B1=%d, B2=%d, icl=%d) error_flags=%d",
+            "  [Op7] total=%d (reasoning=%d, B1=%d, B2=%d, icl=%d, cot_review=%d, decomposition=%d) error_flags=%d",
             op7["total_candidates"],
             op7["gen_reasoning_count"],
             op7["gen_standard_b1_count"],
             op7["gen_complex_b2_count"],
             op7["gen_icl_count"],
+            op7["gen_cot_review_count"],
+            op7["gen_decomposition_count"],
             op7["error_flag_count"],
         )
 
@@ -1413,6 +1441,8 @@ def compute_component_summary(traces: list[dict]) -> dict:
         "avg_standard_b1_candidates": _safe_avg(op7_traces, "gen_standard_b1_count"),
         "avg_complex_b2_candidates": _safe_avg(op7_traces, "gen_complex_b2_count"),
         "avg_icl_candidates": _safe_avg(op7_traces, "gen_icl_count"),
+        "avg_cot_review_candidates": _safe_avg(op7_traces, "gen_cot_review_count"),
+        "avg_decomposition_candidates": _safe_avg(op7_traces, "gen_decomposition_count"),
         "avg_error_flags": _safe_avg(op7_traces, "error_flag_count"),
         "error_flag_rate": (
             sum(t.get("op7", {}).get("error_flag_count", 0) for t in traces)

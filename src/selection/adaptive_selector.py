@@ -58,9 +58,11 @@ def _generator_rank(generator_id: str) -> int:
     Ranking:
       0 — semantic generators
       1 — review generators
-      2 — icl_C*        (starts with "icl")
-      3 — reasoning_A*  (starts with "reasoning")
-      4 — standard_B1*  (starts with "standard") — lowest
+      2 — icl_C*            (starts with "icl")
+      3 — reasoning_A*      (starts with "reasoning")
+      4 — cot_review_D*     (starts with "cot_review")
+      5 — decomposition_G*  (starts with "decomposition")
+      6 — standard_B1*      (starts with "standard") — lowest
     """
     gid = generator_id.lower()
     if gid.startswith("semantic"):
@@ -71,7 +73,11 @@ def _generator_rank(generator_id: str) -> int:
         return 2
     if gid.startswith("reasoning"):
         return 3
-    return 4  # standard B1 or unknown
+    if gid.startswith("cot_review"):
+        return 4
+    if gid.startswith("decomposition"):
+        return 5
+    return 6  # standard B1 or unknown
 
 
 # ---------------------------------------------------------------------------

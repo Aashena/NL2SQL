@@ -38,6 +38,8 @@ from src.schema_linking.schema_linker import link_schema, LinkedSchemas
 from src.generation.reasoning_generator import ReasoningGenerator
 from src.generation.standard_generator import StandardGenerator
 from src.generation.icl_generator import ICLGenerator
+from src.generation.cot_review_generator import CotReviewGenerator
+from src.generation.decomposition_generator import DecompositionGenerator
 from src.generation.review_generator import ReviewGenerator
 from src.generation.semantic_generator import SemanticGenerator
 from src.fixing.query_fixer import QueryFixer
@@ -110,6 +112,8 @@ class QuestionContext:
 _reasoning_generator = ReasoningGenerator()
 _standard_generator = StandardGenerator()
 _icl_generator = ICLGenerator()
+_cot_review_generator = CotReviewGenerator()
+_decomposition_generator = DecompositionGenerator()
 _review_generator = ReviewGenerator()
 _semantic_generator = SemanticGenerator()
 _query_fixer = QueryFixer()
@@ -362,18 +366,38 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
             ),
             "icl",
         ),
+        _timed_generate(
+            _cot_review_generator.generate(
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                grounding=grounding,
+            ),
+            "cot_review",
+        ),
+        _timed_generate(
+            _decomposition_generator.generate(
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                grounding=grounding,
+            ),
+            "decomposition",
+        ),
     )
 
     # Flatten all candidate lists; empty lists from timed-out generators are skipped.
     candidates = [c for sublist in gen_results for c in sublist]
     logger.info(
         "[%s] Op 7: %d total candidates generated "
-        "(%d reasoning, %d standard, %d ICL)",
+        "(%d reasoning, %d standard, %d ICL, %d cot_review, %d decomposition)",
         db_id,
         len(candidates),
         len(gen_results[0]),
         len(gen_results[1]),
         len(gen_results[2]),
+        len(gen_results[3]),
+        len(gen_results[4]),
     )
 
     # -----------------------------------------------------------------------
