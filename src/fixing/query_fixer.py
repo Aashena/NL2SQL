@@ -68,6 +68,25 @@ _ERR_TYPE = "type_error"
 _ERR_EMPTY = "empty_result"
 _ERR_OTHER = "other_error"
 
+# ---------------------------------------------------------------------------
+# Phase E two-step conversation constants
+# ---------------------------------------------------------------------------
+
+_SQL_FIX_RESPONSE_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "SQL Query": {
+            "type": "string",
+            "description": "The corrected SQL query",
+        }
+    },
+    "required": ["SQL Query"],
+}
+
+_FIX_STEP2_PROMPT = "So the corrected SQL would be:"
+_SAME_ERROR_PROMPT = "I am still getting the same error."
+_EXEC_FIX_MAX_TOKENS = 65536
+
 
 def _categorize_error(
     error_message: Optional[str],
@@ -130,6 +149,19 @@ def _error_instruction(
             "Or maybe you should try a different join approach."
         )
     return f"Fix the following error: {error_message}"
+
+
+def _extract_fix_sql(response, reasoning_text: str) -> str:
+    """Extract SQL from a structured fix response, with fallback to reasoning text."""
+    if response.tool_inputs:
+        sql = response.tool_inputs[0].get("SQL Query", "")
+        if sql:
+            return clean_sql(sql)
+    if response.text:
+        extracted = clean_sql(response.text)
+        if extracted:
+            return extracted
+    return clean_sql(reasoning_text)
 
 
 # ---------------------------------------------------------------------------
@@ -505,11 +537,13 @@ class QueryFixer:
 
         Called for every candidate concurrently (step 8.2E of fix_candidates).
 
-        For candidates that are already executable and non-empty this is a no-op
-        (returns immediately, no LLM call).  For broken/empty candidates it runs up
-        to _BETA exec-focused fix attempts.  If the candidate is still broken after
-        all attempts it is marked discarded=True; the caller will exclude it from
-        Phase G and Phase O and will not include it in the final returned list.
+        Uses a two-step conversational approach per iteration:
+          Step 1 — Ask the LLM to reason about the error (free text).
+          Step 2 — Ask "So the corrected SQL would be:" (structured output).
+
+        When the same error category persists across iterations, the conversation
+        continues (appending "I am still getting the same error.") rather than
+        starting fresh.  Schema is only included for schema and empty-result errors.
 
         Fix iterations consumed here carry forward through Phase G and Phase O.
         """
@@ -527,6 +561,12 @@ class QueryFixer:
         current_result = initial_result
         fix_iterations = 0
         iter_trace: list[dict] = []
+        conversation_messages: list[dict[str, str]] = []
+        prev_category: Optional[str] = None
+
+        system_blocks = [
+            CacheableText(text="You are an expert SQL debugger.", cache=False)
+        ]
 
         for iteration in range(_BETA):
             if current_result.success and not current_result.is_empty:
@@ -534,35 +574,66 @@ class QueryFixer:
 
             category = _categorize_error(current_result.error, current_result.is_empty)
             instruction = _error_instruction(category, current_result.error)
+            include_schema = category in (_ERR_SCHEMA, _ERR_EMPTY)
 
-            fix_prompt = self._build_fix_prompt(
-                sql=current_sql,
-                question=question,
-                evidence=evidence,
-                schemas=schemas,
-                cell_matches=cell_matches,
-                exec_issues=[instruction],
-                verif_eval=None,
-                verif_specs=[],
-                exec_result=current_result,
-            )
+            # Decide: continue conversation or start fresh
+            same_error = prev_category is not None and category == prev_category
+            if same_error and conversation_messages:
+                conversation_messages.append(
+                    {"role": "user", "content": _SAME_ERROR_PROMPT}
+                )
+            else:
+                fix_prompt = self._build_fix_prompt(
+                    sql=current_sql,
+                    question=question,
+                    evidence=evidence,
+                    schemas=schemas,
+                    cell_matches=cell_matches,
+                    exec_issues=[instruction],
+                    verif_eval=None,
+                    verif_specs=[],
+                    exec_result=current_result,
+                    include_schema=include_schema,
+                    trailing_instruction=(
+                        "What is the reason for this error and how can you fix it?"
+                    ),
+                )
+                conversation_messages = [{"role": "user", "content": fix_prompt}]
 
             try:
                 client = get_client()
-                response = await client.generate(
+
+                # Step 1: reasoning (free text)
+                response1 = await client.generate(
                     model=settings.model_fast,
-                    system=[
-                        CacheableText(
-                            text="You are an expert SQL debugger.", cache=False
-                        )
-                    ],
-                    messages=[{"role": "user", "content": fix_prompt}],
+                    system=system_blocks,
+                    messages=list(conversation_messages),
                     tools=[],
                     temperature=0.0,
-                    max_tokens=1000,
+                    max_tokens=_EXEC_FIX_MAX_TOKENS,
                 )
-                fixed_sql_raw = response.text or ""
-                fixed_sql = clean_sql(fixed_sql_raw)
+                reasoning_text = response1.text or ""
+                conversation_messages.append(
+                    {"role": "assistant", "content": reasoning_text}
+                )
+
+                # Step 2: structured SQL extraction
+                conversation_messages.append(
+                    {"role": "user", "content": _FIX_STEP2_PROMPT}
+                )
+                response2 = await client.generate(
+                    model=settings.model_fast,
+                    system=system_blocks,
+                    messages=list(conversation_messages),
+                    tools=[],
+                    response_schema=_SQL_FIX_RESPONSE_SCHEMA,
+                    temperature=0.0,
+                    max_tokens=_EXEC_FIX_MAX_TOKENS,
+                )
+                fixed_sql = _extract_fix_sql(response2, reasoning_text)
+                conversation_messages.append(
+                    {"role": "assistant", "content": fixed_sql}
+                )
             except LLMError as exc:
                 logger.warning(
                     "Phase E fix iteration %d failed for candidate %r: %s",
@@ -580,6 +651,7 @@ class QueryFixer:
             fix_iterations += 1
             current_sql = fixed_sql
             current_result = new_result
+            prev_category = category
 
             if self._trace:
                 entry = _build_iter_entry(
@@ -595,6 +667,7 @@ class QueryFixer:
                     fix_produced_different_sql=(current_sql != prev_sql),
                 )
                 entry["phase"] = "exec_fix"
+                entry["conversation_continued"] = same_error
                 iter_trace.append(entry)
 
         discarded = not (current_result.success and not current_result.is_empty)
@@ -1202,6 +1275,9 @@ class QueryFixer:
         verif_eval: Optional[VerificationEvaluation] = None,
         verif_specs: Optional[list[VerificationTestSpec]] = None,
         exec_result: Optional["ExecutionResult"] = None,
+        *,
+        include_schema: bool = True,
+        trailing_instruction: str = "Write only the corrected SQL query. No explanation.",
     ) -> str:
         """Build the combined fix prompt with execution and verification feedback.
 
@@ -1332,10 +1408,15 @@ class QueryFixer:
                 + "\n"
             )
 
+        schema_block = (
+            f"Database Schema:\n{schemas.s2_ddl}\n\n"
+            if include_schema
+            else ""
+        )
+
         return (
             "You are an expert SQL debugger. Fix the SQL query below.\n\n"
-            "Database Schema:\n"
-            f"{schemas.s2_ddl}\n\n"
+            f"{schema_block}"
             f"Question: {question}\n"
             f"Evidence: {evidence or 'None'}\n"
             f"Matched values in database:\n{formatted_cells}\n\n"
@@ -1344,7 +1425,7 @@ class QueryFixer:
             f"{result_sample}\n"
             "Issues found:\n"
             f"{issues_block}\n\n"
-            "Write only the corrected SQL query. No explanation."
+            f"{trailing_instruction}"
         )
 
 

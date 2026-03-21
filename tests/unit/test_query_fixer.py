@@ -112,17 +112,34 @@ def _make_cell_matches() -> list[CellMatch]:
 
 
 def _make_mock_fix_client(sql_text: str = "SELECT * FROM students") -> AsyncMock:
-    """Return an AsyncMock LLM client whose .generate() returns the given SQL as fix."""
+    """Return an AsyncMock LLM client whose .generate() handles both the
+    two-step Phase E conversation and single-call Phase G/O fixes.
+
+    When response_schema is provided (Phase E step 2): returns tool_inputs.
+    Otherwise (Phase E step 1, Phase G/O fix calls): returns sql_text as plain text.
+    """
     mock_client = AsyncMock()
-    mock_client.generate = AsyncMock(
-        return_value=LLMResponse(
+
+    def _side_effect(**kwargs):
+        if kwargs.get("response_schema") is not None:
+            # Phase E step 2: structured extraction
+            return LLMResponse(
+                tool_inputs=[{"SQL Query": sql_text}],
+                text=None,
+                thinking=None,
+                input_tokens=50,
+                output_tokens=20,
+            )
+        # Phase E step 1 (reasoning) or Phase G/O single-call fix
+        return LLMResponse(
             tool_inputs=[],
             text=sql_text,
             thinking=None,
             input_tokens=50,
             output_tokens=20,
         )
-    )
+
+    mock_client.generate = AsyncMock(side_effect=_side_effect)
     return mock_client
 
 
@@ -283,9 +300,10 @@ async def test_max_3_iterations():
                 cell_matches=[],
             )
 
-        # Phase E should have tried exactly 3 fix iterations (β=3)
-        assert mock_client.generate.call_count == 3, (
-            f"Expected exactly 3 LLM fix calls (β=3), got {mock_client.generate.call_count}"
+        # Phase E should have tried exactly 3 fix iterations (β=3),
+        # each iteration makes 2 LLM calls (reasoning + structured extraction)
+        assert mock_client.generate.call_count == 6, (
+            f"Expected exactly 6 LLM fix calls (β=3 × 2 steps), got {mock_client.generate.call_count}"
         )
         # Candidate is discarded — not in the returned list
         assert len(results) == 0
@@ -439,9 +457,19 @@ async def test_parallel_fixing_independent_candidates():
         async def tracked_generate(**kwargs):
             await asyncio.sleep(0)
             completed_calls.append(len(completed_calls))
+            if kwargs.get("response_schema") is not None:
+                # Step 2: structured extraction
+                return LLMResponse(
+                    tool_inputs=[{"SQL Query": "SELECT * FROM students"}],
+                    text=None,
+                    thinking=None,
+                    input_tokens=50,
+                    output_tokens=20,
+                )
+            # Step 1: reasoning
             return LLMResponse(
                 tool_inputs=[],
-                text="SELECT * FROM students",
+                text="The fix is to use FROM instead of form.",
                 thinking=None,
                 input_tokens=50,
                 output_tokens=20,
@@ -461,7 +489,8 @@ async def test_parallel_fixing_independent_candidates():
             )
 
         assert len(results) == 3
-        assert len(completed_calls) == 3
+        # 3 candidates × 2 calls each (reasoning + structured) = 6
+        assert len(completed_calls) == 6
         for fc in results:
             assert fc.fix_iterations == 1
             assert fc.final_sql == "SELECT * FROM students"
@@ -2290,15 +2319,18 @@ async def test_exec_phase_partial_discard():
             # Inspect the SQL in the fix prompt to decide what to return.
             messages = kwargs.get("messages", [])
             prompt = messages[0]["content"] if messages else ""
-            if "SELECT form students" in prompt:
-                # "fixable" candidate — return valid SQL
+            is_fixable = "SELECT form students" in prompt
+            fixed_sql = "SELECT * FROM students" if is_fixable else "SELECT * FROM no_such_table"
+
+            if kwargs.get("response_schema") is not None:
+                # Phase E step 2: structured extraction
                 return LLMResponse(
-                    tool_inputs=[], text="SELECT * FROM students", thinking=None,
-                    input_tokens=50, output_tokens=20,
+                    tool_inputs=[{"SQL Query": fixed_sql}], text=None,
+                    thinking=None, input_tokens=50, output_tokens=20,
                 )
-            # "broken" candidate — return same unfixable SQL
+            # Phase E step 1 (reasoning) or Phase G/O fix
             return LLMResponse(
-                tool_inputs=[], text="SELECT * FROM no_such_table", thinking=None,
+                tool_inputs=[], text=fixed_sql, thinking=None,
                 input_tokens=50, output_tokens=20,
             )
 
@@ -2347,5 +2379,245 @@ async def test_all_candidates_discarded_returns_empty_list():
             )
 
         assert results == []
+    finally:
+        os.unlink(db_path)
+
+
+# ============================================================================
+# Phase E Two-Step Conversation Tests
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_two_step_conversation():
+    """Each Phase E fix iteration makes exactly 2 LLM calls: reasoning + structured."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # SQL with syntax error — will be fixed in 1 iteration
+        candidates = [_make_candidate("SELECT form students")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert len(results) == 1
+        assert results[0].fix_iterations == 1
+        # Exactly 2 LLM calls: step 1 (reasoning) + step 2 (structured)
+        assert mock_client.generate.call_count == 2
+
+        # Step 1: no response_schema
+        step1_kwargs = mock_client.generate.call_args_list[0].kwargs
+        assert step1_kwargs.get("response_schema") is None
+
+        # Step 2: has response_schema
+        step2_kwargs = mock_client.generate.call_args_list[1].kwargs
+        assert step2_kwargs.get("response_schema") is not None
+        assert "SQL Query" in step2_kwargs["response_schema"]["properties"]
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_no_schema_for_syntax_errors():
+    """Schema is omitted from Phase E fix prompt for syntax errors (non-schema category)."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # "SELEC" is a syntax error (not a missing column/table)
+        candidates = [_make_candidate("SELEC * FROM students")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # Step 1 prompt should NOT contain the schema DDL for a syntax error
+        step1_prompt = mock_client.generate.call_args_list[0].kwargs["messages"][0]["content"]
+        assert "Database Schema:" not in step1_prompt
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_schema_included_for_schema_errors():
+    """Schema IS included in Phase E fix prompt for schema errors."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # "no such table" error → schema error category
+        candidates = [_make_candidate("SELECT * FROM nonexistent_table")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        step1_prompt = mock_client.generate.call_args_list[0].kwargs["messages"][0]["content"]
+        assert "Database Schema:" in step1_prompt
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_schema_included_for_empty_results():
+    """Schema IS included in Phase E fix prompt for empty result errors."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # Valid SQL but returns 0 rows → empty_result category
+        candidates = [_make_candidate("SELECT * FROM students WHERE gpa > 5.0")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="Who has GPA above 5.0?",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        step1_prompt = mock_client.generate.call_args_list[0].kwargs["messages"][0]["content"]
+        assert "Database Schema:" in step1_prompt
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_conversation_continues_on_same_error():
+    """When the same error category persists, conversation continues with
+    'I am still getting the same error.' instead of a fresh prompt."""
+    from src.fixing.query_fixer import _SAME_ERROR_PROMPT
+
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # "SELEC * FROM students" → syntax error; mock returns same bad SQL
+        candidates = [_make_candidate("SELEC * FROM students")]
+        mock_client = _make_mock_fix_client("SELEC * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # 3 iterations × 2 calls = 6 total
+        assert mock_client.generate.call_count == 6
+
+        # Iteration 2, step 1 (call index 2): messages should contain _SAME_ERROR_PROMPT
+        iter2_step1_kwargs = mock_client.generate.call_args_list[2].kwargs
+        iter2_messages = iter2_step1_kwargs["messages"]
+        # Last user message should be the "same error" prompt
+        user_messages = [m for m in iter2_messages if m["role"] == "user"]
+        assert user_messages[-1]["content"] == _SAME_ERROR_PROMPT
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_conversation_resets_on_different_error():
+    """When error category changes between iterations, conversation resets (fresh prompt)."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # Start with syntax error ("SELEC" → syntax_error category)
+        candidates = [_make_candidate("SELEC * FROM students")]
+        call_idx = [0]
+
+        async def changing_error_side_effect(**kwargs):
+            call_idx[0] += 1
+            if kwargs.get("response_schema") is not None:
+                if call_idx[0] <= 2:
+                    # First iteration step 2 → return SQL with schema error
+                    # (different category: schema_error)
+                    return LLMResponse(
+                        tool_inputs=[{"SQL Query": "SELECT * FROM nonexistent_table"}],
+                        text=None, thinking=None, input_tokens=50, output_tokens=20,
+                    )
+                # Second iteration onwards → return valid SQL
+                return LLMResponse(
+                    tool_inputs=[{"SQL Query": "SELECT * FROM students"}],
+                    text=None, thinking=None, input_tokens=50, output_tokens=20,
+                )
+            # Step 1: reasoning
+            return LLMResponse(
+                tool_inputs=[], text="Analyzing the error...", thinking=None,
+                input_tokens=50, output_tokens=20,
+            )
+
+        mock_client = AsyncMock()
+        mock_client.generate = AsyncMock(side_effect=changing_error_side_effect)
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # Iteration 2, step 1 (call index 2): should be a fresh conversation
+        # (error changed from syntax_error → schema_error), so messages should
+        # have exactly 1 user message (the new fresh prompt)
+        iter2_step1_kwargs = mock_client.generate.call_args_list[2].kwargs
+        iter2_messages = iter2_step1_kwargs["messages"]
+        assert len(iter2_messages) == 1
+        assert iter2_messages[0]["role"] == "user"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_max_tokens_set():
+    """Phase E fix calls use _EXEC_FIX_MAX_TOKENS (65536)."""
+    from src.fixing.query_fixer import _EXEC_FIX_MAX_TOKENS
+
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        candidates = [_make_candidate("SELECT form students")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # Both step 1 and step 2 should use _EXEC_FIX_MAX_TOKENS
+        for call_args in mock_client.generate.call_args_list:
+            assert call_args.kwargs.get("max_tokens") == _EXEC_FIX_MAX_TOKENS
     finally:
         os.unlink(db_path)
