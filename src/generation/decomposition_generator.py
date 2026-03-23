@@ -105,7 +105,7 @@ class DecompositionGenerator:
             step1_prompt = _build_step1_prompt(question, evidence, s2_schema)
 
             response1 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[{"role": "user", "content": step1_prompt}],
                 tools=[],
@@ -123,7 +123,7 @@ class DecompositionGenerator:
             # Step 2: Write SQL for each sub-question (free text)
             # ==============================================================
             response2 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[
                     {"role": "user", "content": step1_prompt},
@@ -145,7 +145,7 @@ class DecompositionGenerator:
             # Step 3: Combine to answer the original question (free text)
             # ==============================================================
             response3 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[
                     {"role": "user", "content": step1_prompt},
@@ -169,7 +169,7 @@ class DecompositionGenerator:
             # Step 4: Structured extraction — "So the final answer will be:"
             # ==============================================================
             response4 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[
                     {"role": "user", "content": step1_prompt},

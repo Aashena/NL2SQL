@@ -125,7 +125,7 @@ class ReasoningGenerator:
         client = get_client()
         try:
             response = await client.generate(
-                model=settings.model_reasoning,
+                model=settings.model_reasoning_list,
                 system=[system_prompt],
                 messages=[{"role": "user", "content": user_prompt}],
                 tools=[],

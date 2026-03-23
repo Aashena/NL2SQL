@@ -16,6 +16,17 @@ from src.monitoring.fallback_tracker import FallbackEvent, get_tracker
 
 logger = logging.getLogger(__name__)
 
+# Session-level blacklist for rate-limited models.
+# Models added here have returned HTTP 429 (rate limit / quota exhaustion)
+# and are skipped in all future generate() calls for the process lifetime.
+# Thread-safe for asyncio: single event loop, no preemptive context switches.
+_rate_limited_models: set[str] = set()
+
+
+def reset_rate_limited_models() -> None:
+    """Clear the session blacklist. For test isolation only."""
+    _rate_limited_models.clear()
+
 
 @dataclass
 class ToolParam:
@@ -153,9 +164,22 @@ class LLMClient(ABC):
             When all models in the fallback list are rate-limited after retries.
         """
         models: list[str] = [model] if isinstance(model, str) else list(model)
-        last_exc: Optional[LLMRateLimitError] = None
 
-        for idx, m in enumerate(models):
+        # Filter out permanently rate-limited models, preserving order.
+        # If ALL models are blacklisted, fall back to the original list
+        # (the rate limit might have expired; better to try than crash).
+        available = [m for m in models if m not in _rate_limited_models]
+        if not available:
+            if _rate_limited_models:
+                logger.warning(
+                    "All models blacklisted (%s); falling back to original list %r",
+                    sorted(_rate_limited_models), models,
+                )
+            available = models
+
+        last_exc: Optional[LLMError] = None
+
+        for idx, m in enumerate(available):
             try:
                 return await self._generate_single(
                     model=m,
@@ -169,25 +193,54 @@ class LLMClient(ABC):
                     response_schema=response_schema,
                 )
             except LLMRateLimitError as exc:
+                # Permanent: blacklist this model for the rest of the session.
+                _rate_limited_models.add(m)
                 last_exc = exc
-                if idx < len(models) - 1:
+                if idx < len(available) - 1:
                     logger.warning(
-                        "Rate limit on model %r (attempt %d/%d); falling back to %r",
-                        m, idx + 1, len(models), models[idx + 1],
+                        "Rate limit (429) on %r — blacklisted for session; "
+                        "falling back to %r (%d models remaining)",
+                        m, available[idx + 1], len(available) - idx - 1,
                     )
                     get_tracker().record(FallbackEvent(
                         component="llm_base",
                         trigger="rate_limit",
-                        action="model_fallback",
+                        action="model_fallback_blacklist",
                         details={
                             "from_model": m,
-                            "to_model": models[idx + 1],
-                            "attempt": idx + 1,
-                            "total_models": len(models),
+                            "to_model": available[idx + 1],
+                            "blacklisted": sorted(_rate_limited_models),
                         },
                         severity="warning",
                     ))
-            # Non-rate-limit LLMError propagates immediately (no except clause)
+                else:
+                    logger.error(
+                        "Rate limit (429) on %r — blacklisted; no more models to try", m,
+                    )
+            except LLMOverloadedError as exc:
+                # Temporary: try next model for this call only (no blacklist).
+                last_exc = exc
+                if idx < len(available) - 1:
+                    logger.warning(
+                        "Overloaded (503/529) on %r — temporarily falling back to %r "
+                        "(no blacklist); %d models remaining",
+                        m, available[idx + 1], len(available) - idx - 1,
+                    )
+                    get_tracker().record(FallbackEvent(
+                        component="llm_base",
+                        trigger="overloaded",
+                        action="model_fallback_transient",
+                        details={
+                            "from_model": m,
+                            "to_model": available[idx + 1],
+                        },
+                        severity="warning",
+                    ))
+                else:
+                    logger.error(
+                        "Overloaded (503/529) on %r — no more models to try", m,
+                    )
+            # Non-rate-limit, non-overloaded LLMError propagates immediately
 
         raise last_exc  # type: ignore[misc]  # reached only when all models are exhausted
 
@@ -220,8 +273,20 @@ class LLMRateLimitError(LLMError):
     exhaustion), after all per-model retries are exhausted.
 
     When model is passed as a list to generate(), this error triggers fallback
-    to the next model. This is a subclass of LLMError so code that only catches
-    LLMError is unaffected.
+    to the next model AND permanently blacklists the model for the session.
+    This is a subclass of LLMError so code that only catches LLMError is unaffected.
+    """
+    pass
+
+
+class LLMOverloadedError(LLMError):
+    """
+    Raised when a call fails due to server overload (HTTP 503/529),
+    after all per-model retries are exhausted.
+
+    When model is passed as a list to generate(), this error triggers fallback
+    to the next model WITHOUT blacklisting. The overloaded condition is transient
+    — future calls should still try the original model first.
     """
     pass
 

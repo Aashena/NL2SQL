@@ -250,8 +250,8 @@ async def test_model_used(schemas, grounding):
 
     for i, call_args in enumerate(mock_client.generate.call_args_list):
         model_used = call_args.kwargs.get("model")
-        assert model_used == settings.model_reasoning, (
-            f"Call {i}: expected model={settings.model_reasoning!r}, got {model_used!r}"
+        assert model_used == settings.model_reasoning_list, (
+            f"Call {i}: expected model={settings.model_reasoning_list!r}, got {model_used!r}"
         )
 
 

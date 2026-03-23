@@ -168,7 +168,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         try:
             client = get_client()
             _grain_call_kwargs = dict(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_GRAIN_SYSTEM],
                 messages=[{"role": "user", "content": user_msg}],
                 tools=[_GRAIN_TOOL],
@@ -237,7 +237,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_powerful,
+                model=settings.model_powerful_list,
                 system=[_OPTIONAL_TESTS_SYSTEM],
                 messages=[{"role": "user", "content": user_msg}],
                 tools=[],
@@ -366,7 +366,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_COLUMN_ALIGNMENT_SYSTEM],
                 messages=[{"role": "user", "content": user_msg}],
                 tools=[_COLUMN_ALIGNMENT_TOOL],
@@ -702,7 +702,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[CacheableText(text="You are an SQL quality analyst.", cache=False)],
                 messages=[{"role": "user", "content": prompt}],
                 tools=[_boundary_judgment_tool],

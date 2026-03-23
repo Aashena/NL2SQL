@@ -403,39 +403,59 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
     # -----------------------------------------------------------------------
     # Op 7.5: Review Generation (Generator E) + Semantic Review (Generator F)
     #         Both run in parallel on the same candidate pool.
+    #         Skipped if disabled via DISABLED_GENERATORS env var.
     # -----------------------------------------------------------------------
-    logger.info("[%s] Op 7.5: Review + Semantic generation (parallel) …", db_id)
-    review_results, semantic_results = await asyncio.gather(
-        _timed_generate(
-            _review_generator.generate(
-                candidates=candidates,
-                question=question,
-                evidence=evidence,
-                schemas=schemas,
-                db_path=db_path,
-            ),
-            "review",
-        ),
-        _timed_generate(
-            _semantic_generator.generate(
-                candidates=candidates,
-                question=question,
-                evidence=evidence,
-                schemas=schemas,
-                db_path=db_path,
-            ),
-            "semantic",
-        ),
-    )
-    candidates.extend(review_results)
-    candidates.extend(semantic_results)
-    logger.info(
-        "[%s] Op 7.5: %d review + %d semantic candidates (total now %d)",
-        db_id,
-        len(review_results),
-        len(semantic_results),
-        len(candidates),
-    )
+    e_disabled = "E" in settings.disabled_generators_set
+    f_disabled = "F" in settings.disabled_generators_set
+    review_results: list = []
+    semantic_results: list = []
+
+    if e_disabled and f_disabled:
+        logger.info("[%s] Op 7.5: Skipped (generators E, F disabled)", db_id)
+    else:
+        logger.info("[%s] Op 7.5: Review + Semantic generation (parallel) …", db_id)
+        tasks = []
+        task_names: list[str] = []
+        if not e_disabled:
+            tasks.append(_timed_generate(
+                _review_generator.generate(
+                    candidates=candidates,
+                    question=question,
+                    evidence=evidence,
+                    schemas=schemas,
+                    db_path=db_path,
+                ),
+                "review",
+            ))
+            task_names.append("review")
+        if not f_disabled:
+            tasks.append(_timed_generate(
+                _semantic_generator.generate(
+                    candidates=candidates,
+                    question=question,
+                    evidence=evidence,
+                    schemas=schemas,
+                    db_path=db_path,
+                ),
+                "semantic",
+            ))
+            task_names.append("semantic")
+
+        results_75 = await asyncio.gather(*tasks)
+        if "review" in task_names:
+            review_results = results_75[task_names.index("review")]
+        if "semantic" in task_names:
+            semantic_results = results_75[task_names.index("semantic")]
+
+        candidates.extend(review_results)
+        candidates.extend(semantic_results)
+        logger.info(
+            "[%s] Op 7.5: %d review + %d semantic candidates (total now %d)",
+            db_id,
+            len(review_results),
+            len(semantic_results),
+            len(candidates),
+        )
 
     # -----------------------------------------------------------------------
     # Op 8: Query Fixer

@@ -903,38 +903,48 @@ async def _ops_7_9_body(
         "candidates": [],
         "errors": None,
     }
+    e_disabled = "E" in settings.disabled_generators_set
+    f_disabled = "F" in settings.disabled_generators_set
     try:
-        if all_candidates:
-            review_gen = ReviewGenerator()
-            semantic_gen = SemanticGenerator()
-
-            review_semantic_results = await asyncio.gather(
-                _run_gen_with_timeout(
+        if all_candidates and not (e_disabled and f_disabled):
+            tasks = []
+            task_names: list[str] = []
+            if not e_disabled:
+                review_gen = ReviewGenerator()
+                tasks.append(_run_gen_with_timeout(
                     review_gen.generate(
                         candidates=all_candidates,
                         question=question, evidence=evidence,
                         schemas=linked_schemas, db_path=db_path,
                     ),
                     _TIMEOUT_GEN_REVIEW, "review",
-                ),
-                _run_gen_with_timeout(
+                ))
+                task_names.append("review")
+            if not f_disabled:
+                semantic_gen = SemanticGenerator()
+                tasks.append(_run_gen_with_timeout(
                     semantic_gen.generate(
                         candidates=all_candidates,
                         question=question, evidence=evidence,
                         schemas=linked_schemas, db_path=db_path,
                     ),
                     _TIMEOUT_GEN_SEMANTIC, "semantic",
-                ),
-                return_exceptions=True,
-            )
+                ))
+                task_names.append("semantic")
 
-            review_cands = review_semantic_results[0] if not isinstance(review_semantic_results[0], Exception) else []
-            semantic_cands = review_semantic_results[1] if not isinstance(review_semantic_results[1], Exception) else []
+            gen75_raw = await asyncio.gather(*tasks, return_exceptions=True)
 
+            review_cands: list = []
+            semantic_cands: list = []
             gen75_errors = []
-            for name, res in [("review", review_semantic_results[0]), ("semantic", review_semantic_results[1])]:
+            for i, name in enumerate(task_names):
+                res = gen75_raw[i]
                 if isinstance(res, Exception):
                     gen75_errors.append(f"{name}: {type(res).__name__}: {res}")
+                elif name == "review":
+                    review_cands = res
+                else:
+                    semantic_cands = res
 
             all_candidates.extend(review_cands)
             all_candidates.extend(semantic_cands)
@@ -960,6 +970,9 @@ async def _ops_7_9_body(
                 "  [Op7.5] review=%d, semantic=%d (total now %d)",
                 len(review_cands), len(semantic_cands), len(all_candidates),
             )
+        elif e_disabled or f_disabled:
+            disabled = [g for g in ["E", "F"] if g in settings.disabled_generators_set]
+            logger.info("  [Op7.5] Skipped (generators %s disabled)", ", ".join(disabled))
 
     except Exception as exc:
         op7_5["errors"] = f"{type(exc).__name__}: {exc}"
@@ -1645,6 +1658,53 @@ def compute_component_summary(traces: list[dict]) -> dict:
         ),
     }
 
+    # ---- Per-generator accuracy ----
+    _GEN_PREFIXES = {
+        "A_reasoning": "reasoning_",
+        "B1_standard": "standard_",
+        "C_icl": "icl_",
+        "D_cot_review": "cot_review_",
+        "E_review": "review_E",
+        "F_semantic": "semantic_F",
+        "G_decomposition": "decomposition_",
+    }
+    per_generator: dict[str, dict] = {}
+    for gen_name, prefix in _GEN_PREFIXES.items():
+        # Oracle accuracy: fraction of questions where at least one candidate
+        # from this generator was oracle-correct (post-fix).
+        oracle_correct_count = 0
+        questions_with_gen = 0
+        for detail in op8_details:
+            cands_from_gen = [
+                c for c in detail.get("candidates", [])
+                if c.get("generator_id", "").startswith(prefix)
+            ]
+            if cands_from_gen:
+                questions_with_gen += 1
+                if any(c.get("is_oracle_correct", False) for c in cands_from_gen):
+                    oracle_correct_count += 1
+
+        # Winner accuracy: of questions where this generator won selection,
+        # how many were correct?
+        winner_correct = sum(
+            1 for t in traces
+            if t.get("winner_generator", "").startswith(prefix)
+            and t.get("correct", False)
+        )
+        winner_total = sum(
+            1 for t in traces
+            if t.get("winner_generator", "").startswith(prefix)
+        )
+
+        per_generator[gen_name] = {
+            "oracle_accuracy": round(oracle_correct_count / questions_with_gen, 3) if questions_with_gen > 0 else 0.0,
+            "oracle_correct_questions": oracle_correct_count,
+            "questions_with_candidates": questions_with_gen,
+            "winner_count": winner_total,
+            "winner_correct_count": winner_correct,
+            "winner_accuracy": round(winner_correct / winner_total, 3) if winner_total > 0 else 0.0,
+        }
+
     return {
         "n_total": n,
         "n_correct": n_correct,
@@ -1658,6 +1718,7 @@ def compute_component_summary(traces: list[dict]) -> dict:
         "op8_verification": op8_verif_summary,
         "op9": op9_summary,
         "oracle": oracle_summary,
+        "per_generator": per_generator,
         "total_latency_s": sum(t.get("latency_s", 0) for t in traces),
         "avg_latency_s": _safe_avg(traces, "latency_s"),
         "total_cost_estimate": 0.0,  # Phase 1: cost tracking not implemented

@@ -271,7 +271,7 @@ class ReviewGenerator:
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_powerful,
+                model=settings.model_powerful_list,
                 system=[_REVIEW_SYSTEM_PREAMBLE, schema_block],
                 messages=[{"role": "user", "content": user_msg}],
                 tools=[],

@@ -452,8 +452,8 @@ async def test_haiku_used_for_pairwise():
     assert mock_client.generate.call_count >= 1
     for call_args in mock_client.generate.call_args_list:
         model_used = call_args.kwargs.get("model")
-        assert model_used == settings.model_fast, (
-            f"Expected model={settings.model_fast!r}, got {model_used!r}"
+        assert model_used == settings.model_fast_list, (
+            f"Expected model={settings.model_fast_list!r}, got {model_used!r}"
         )
         tools_used = call_args.kwargs.get("tools")
         assert tools_used == [], (

@@ -148,10 +148,10 @@ async def test_b1_uses_fast_model(schemas, grounding):
 
     fast_model_calls = [
         ca for ca in call_args_list
-        if ca.kwargs.get("model") == settings.model_fast
+        if ca.kwargs.get("model") == settings.model_fast_list
     ]
     assert len(fast_model_calls) == 2, (
-        f"Expected 2 calls with model_fast={settings.model_fast!r}, "
+        f"Expected 2 calls with model_fast_list={settings.model_fast_list!r}, "
         f"got {len(fast_model_calls)}"
     )
 

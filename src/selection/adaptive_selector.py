@@ -511,7 +511,7 @@ class AdaptiveSelector:
             try:
                 client = get_client()
                 response = await client.generate(
-                    model=settings.model_fast,
+                    model=settings.model_fast_list,
                     system=_system,
                     messages=[{"role": "user", "content": prompt}],
                     tools=[],

@@ -177,7 +177,7 @@ async def ground_context(
 
     try:
         response = await client.generate(
-            model=settings.model_fast,
+            model=settings.model_fast_list,
             system=[CacheableText(text=_SYSTEM_PROMPT, cache=True)],
             messages=[{"role": "user", "content": user_message}],
             tools=[_EXTRACT_GROUNDING_TOOL],

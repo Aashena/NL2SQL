@@ -21,12 +21,13 @@ from typing import Any, Optional
 
 from tenacity import (
     retry,
+    retry_if_exception,
     retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
 )
 
-from src.llm.base import CacheableText, LLMClient, LLMError, LLMMalformedToolError, LLMRateLimitError, LLMResponse, ThinkingConfig, ToolParam
+from src.llm.base import CacheableText, LLMClient, LLMError, LLMMalformedToolError, LLMOverloadedError, LLMRateLimitError, LLMResponse, ThinkingConfig, ToolParam
 from src.monitoring.fallback_tracker import FallbackEvent, get_tracker
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,18 @@ def _is_rate_limit_error(exc: Exception) -> bool:
         pass
     s = str(exc).lower()
     return "resource_exhausted" in s or "429" in s or "quota" in s
+
+
+def _is_overloaded_error(exc: Exception) -> bool:
+    """Return True if exc is a Gemini 503 / service unavailable / overloaded error."""
+    try:
+        from google.api_core.exceptions import ServiceUnavailable  # type: ignore[import]
+        if isinstance(exc, ServiceUnavailable):
+            return True
+    except ImportError:
+        pass
+    s = str(exc).lower()
+    return "503" in s or "service unavailable" in s or "overloaded" in s
 
 
 class GeminiClient(LLMClient):
@@ -273,6 +286,10 @@ class GeminiClient(LLMClient):
                 raise LLMRateLimitError(
                     f"Gemini rate limit after retries (model={model}): {exc}"
                 ) from exc
+            if _is_overloaded_error(exc):
+                raise LLMOverloadedError(
+                    f"Gemini overloaded after retries (model={model}): {exc}"
+                ) from exc
             raise LLMError(f"Gemini API call failed after retries: {exc}") from exc
 
     def _get_semaphore(self) -> asyncio.Semaphore:
@@ -307,7 +324,7 @@ class GeminiClient(LLMClient):
             return None
 
     @retry(
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception(lambda exc: not _is_rate_limit_error(exc)),
         wait=wait_exponential(multiplier=1, min=2, max=30),
         stop=stop_after_attempt(3),
         reraise=True,

@@ -121,7 +121,7 @@ class CotReviewGenerator:
             step1_prompt = _build_step1_prompt(question, evidence, s2_schema)
 
             response1 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[{"role": "user", "content": step1_prompt}],
                 tools=[],
@@ -137,7 +137,7 @@ class CotReviewGenerator:
 
             # Step 2: Structured extraction — continue same conversation
             response2 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[
                     {"role": "user", "content": step1_prompt},
@@ -175,7 +175,7 @@ class CotReviewGenerator:
             )
 
             response3 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[{"role": "user", "content": step3_prompt}],
                 tools=[],
@@ -191,7 +191,7 @@ class CotReviewGenerator:
 
             # Step 4: Structured extraction — continue same conversation
             response4 = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_SYSTEM_PROMPT],
                 messages=[
                     {"role": "user", "content": step3_prompt},

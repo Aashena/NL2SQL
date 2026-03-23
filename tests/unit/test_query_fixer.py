@@ -339,8 +339,8 @@ async def test_fix_uses_haiku_model():
 
         for ca in mock_client.generate.call_args_list:
             model_used = ca.kwargs.get("model")
-            assert model_used == settings.model_fast, (
-                f"Expected model={settings.model_fast!r}, got {model_used!r}"
+            assert model_used == settings.model_fast_list, (
+                f"Expected model={settings.model_fast_list!r}, got {model_used!r}"
             )
     finally:
         os.unlink(db_path)

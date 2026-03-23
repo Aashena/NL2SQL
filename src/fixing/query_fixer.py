@@ -605,7 +605,7 @@ class QueryFixer:
 
                 # Step 1: reasoning (free text)
                 response1 = await client.generate(
-                    model=settings.model_fast,
+                    model=settings.model_fast_list,
                     system=system_blocks,
                     messages=list(conversation_messages),
                     tools=[],
@@ -622,7 +622,7 @@ class QueryFixer:
                     {"role": "user", "content": _FIX_STEP2_PROMPT}
                 )
                 response2 = await client.generate(
-                    model=settings.model_fast,
+                    model=settings.model_fast_list,
                     system=system_blocks,
                     messages=list(conversation_messages),
                     tools=[],
@@ -923,7 +923,7 @@ class QueryFixer:
             try:
                 client = get_client()
                 response = await client.generate(
-                    model=settings.model_fast,
+                    model=settings.model_fast_list,
                     system=[
                         CacheableText(
                             text="You are an expert SQL debugger.", cache=False
@@ -1189,7 +1189,7 @@ class QueryFixer:
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[CacheableText(text="You are an expert SQL debugger.", cache=False)],
                 messages=[{"role": "user", "content": grain_fix_prompt}],
                 tools=[],

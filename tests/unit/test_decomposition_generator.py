@@ -181,8 +181,8 @@ async def test_uses_model_fast(schemas, grounding):
 
     assert mock_client.generate.call_count == 4
     for i, ca in enumerate(mock_client.generate.call_args_list):
-        assert ca.kwargs["model"] == settings.model_fast, (
-            f"Call {i}: expected model_fast={settings.model_fast!r}, "
+        assert ca.kwargs["model"] == settings.model_fast_list, (
+            f"Call {i}: expected model_fast_list={settings.model_fast_list!r}, "
             f"got {ca.kwargs['model']!r}"
         )
 
