@@ -49,7 +49,7 @@ def _has_limit_clause(sql: str) -> bool:
 def execute_sql(
     db_path: str,
     sql: str,
-    timeout: float = 30.0,
+    timeout: float = 600.0,
 ) -> ExecutionResult:
     """
     Execute *sql* against the SQLite database at *db_path*.
