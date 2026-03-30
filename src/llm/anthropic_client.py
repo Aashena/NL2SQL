@@ -15,11 +15,12 @@ import httpx
 from tenacity import (
     retry,
     retry_if_exception_type,
+    retry_if_not_exception_type,
     stop_after_attempt,
     wait_exponential,
 )
 
-from src.llm.base import CacheableText, LLMClient, LLMError, LLMRateLimitError, LLMResponse, ThinkingConfig, ToolParam
+from src.llm.base import CacheableText, LLMClient, LLMError, LLMOverloadedError, LLMRateLimitError, LLMResponse, ThinkingConfig, ToolParam, _apply_response_schema
 
 
 class AnthropicClient(LLMClient):
@@ -44,7 +45,13 @@ class AnthropicClient(LLMClient):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
+        # When response_schema is provided, wrap it as a single forced tool.
+        # Anthropic tool calling is reliable (no MALFORMED errors), so this is
+        # transparent to the caller — the result lands in tool_inputs[0] as usual.
+        tools, tool_choice_name = _apply_response_schema(response_schema, tools, tool_choice_name)
+
         system_blocks = _build_system_blocks(system)
         tool_defs = [_to_anthropic_tool(t) for t in tools]
         tool_choice = (
@@ -75,13 +82,21 @@ class AnthropicClient(LLMClient):
             raise LLMRateLimitError(
                 f"Anthropic rate limit after retries (model={model}): {exc}"
             ) from exc
+        except anthropic.APIStatusError as exc:
+            if exc.status_code == 529:
+                raise LLMOverloadedError(
+                    f"Anthropic overloaded after retries (model={model}): {exc}"
+                ) from exc
+            raise LLMError(
+                f"Anthropic API error (status={exc.status_code}, model={model}): {exc}"
+            ) from exc
         except Exception as exc:
             raise LLMError(f"Anthropic API call failed after retries: {exc}") from exc
 
         return _parse_response(raw)
 
     @retry(
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(anthropic.RateLimitError),
         wait=wait_exponential(multiplier=1, min=2, max=30),
         stop=stop_after_attempt(3),
         reraise=True,

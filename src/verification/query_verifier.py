@@ -23,7 +23,6 @@ Test types:
 
   Expensive (1 LLM call each, run every iteration):
     boundary         — date/time constraints match the question's period
-    symmetry         — aggregate total matches sum of sub-groups
 
 Module layout
 -------------
@@ -34,7 +33,7 @@ without modification.  Implementation details live in the submodules:
   _constants.py           — penalty/bonus constants, test-type frozensets
   _ordering_helpers.py    — _extract_limit_from_question, _derive_direction_from_question
   _models.py              — VerificationTestSpec, VerificationTestResult, VerificationEvaluation
-  _llm_schemas.py         — _PLAN_TOOL, _COLUMN_ALIGNMENT_TOOL, _PLAN_SYSTEM, _COLUMN_ALIGNMENT_SYSTEM
+  _llm_schemas.py         — _OPTIONAL_TESTS_SCHEMA, _COLUMN_ALIGNMENT_TOOL, _PLAN_SYSTEM, _COLUMN_ALIGNMENT_SYSTEM
   _cheap_evaluators.py    — CheapEvaluatorMixin (_eval_grain/null/duplicate/ordering/scale)
   _expensive_evaluators.py— ExpensiveEvaluatorMixin (_eval_column_alignment, _eval_symmetry)
 
@@ -62,12 +61,8 @@ from src.llm.base import ToolParam, sanitize_prompt_text
 
 from src.verification._constants import (  # noqa: F401
     _ALL_TEST_TYPES,
-    _BONUS_ALL_PASS,
     _CHEAP_TESTS,
     _EXPENSIVE_TESTS,
-    _MAX_BONUS,
-    _PENALTY_CRITICAL,
-    _PENALTY_MINOR,
 )
 from src.verification._ordering_helpers import (  # noqa: F401
     _ASC_KEYWORDS,
@@ -87,10 +82,10 @@ from src.verification._llm_schemas import (  # noqa: F401
     _COLUMN_ALIGNMENT_TOOL,
     _GRAIN_SYSTEM,
     _GRAIN_TOOL,
+    _OPTIONAL_TESTS_SCHEMA,
     _OPTIONAL_TESTS_SYSTEM,
-    _OPTIONAL_TESTS_TOOL,
+    _PLAN_SCHEMA,   # backward-compat alias
     _PLAN_SYSTEM,   # backward-compat alias
-    _PLAN_TOOL,     # backward-compat alias
 )
 from src.verification._cheap_evaluators import CheapEvaluatorMixin
 from src.verification._expensive_evaluators import ExpensiveEvaluatorMixin
@@ -130,7 +125,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         verifier = QueryVerifier()
 
         # Once per question (runs three LLM calls concurrently):
-        specs = await verifier.generate_plan(question, evidence, schema)
+        specs = await verifier.generate_plan(question, evidence, s1_ddl=s1_ddl, s2_ddl=s2_ddl)
 
         # Per candidate, per fix iteration:
         eval_result = await verifier.evaluate_candidate(
@@ -159,15 +154,12 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         """
         q = sanitize_prompt_text(question)
         ev = sanitize_prompt_text(evidence or "None")
-        # TODO: schema is truncated at 3000 chars which can cut mid-table-definition,
-        # causing the LLM to hallucinate table/column names not present in the schema.
-        # Future fix: pass only the most relevant tables (e.g. top-K by BM25 relevance).
-        schema_abbrev = sanitize_prompt_text(schema[:3000])
+        schema_s2 = sanitize_prompt_text(schema)
 
         user_msg = (
             f"Question: {q}\n"
             f"Evidence: {ev}\n\n"
-            f"Database Schema:\n{schema_abbrev}\n\n"
+            f"Database Schema:\n{schema_s2}\n\n"
             "Generate the grain verification test for this question. "
             "Use ONLY table and column names from the Database Schema above "
             "in your verification_sql_upper. Call grain_verification now."
@@ -176,7 +168,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         try:
             client = get_client()
             _grain_call_kwargs = dict(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_GRAIN_SYSTEM],
                 messages=[{"role": "user", "content": user_msg}],
                 tools=[_GRAIN_TOOL],
@@ -227,77 +219,116 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
     ) -> list[VerificationTestSpec]:
         """
         Dedicated LLM call (model_powerful) for optional tests: null, duplicate,
-        ordering, scale, boundary, symmetry. Grain is excluded from this call.
+        ordering, scale, boundary. Grain is excluded from this call.
 
         Returns an empty list on any LLM failure — the grain spec is unaffected.
         """
         q = sanitize_prompt_text(question)
         ev = sanitize_prompt_text(evidence or "None")
-        schema_abbrev = sanitize_prompt_text(schema[:3000])
+        schema_s2 = sanitize_prompt_text(schema)
 
         user_msg = (
             f"Question: {q}\n"
             f"Evidence: {ev}\n\n"
-            f"Database Schema:\n{schema_abbrev}\n\n"
+            f"Database Schema:\n{schema_s2}\n\n"
             "Generate the optional verification tests for this question."
         )
 
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_powerful,
+                model=settings.model_powerful_list,
                 system=[_OPTIONAL_TESTS_SYSTEM],
                 messages=[{"role": "user", "content": user_msg}],
-                tools=[_OPTIONAL_TESTS_TOOL],
-                tool_choice_name="verification_plan",
+                tools=[],
+                response_schema=_OPTIONAL_TESTS_SCHEMA,
                 temperature=0.0,
-                max_tokens=1800,
+                max_tokens=4096,
             )
             if not response.tool_inputs:
                 return []
-            # New flat schema: each test type is a top-level key in the response dict.
-            # Presence of a key = test applies; absence = test not applicable.
+            # Nested schema: each test type is a top-level key whose value is an
+            # object with "applicable" (required) and optional data fields.
             raw = response.tool_inputs[0]
             specs: list[VerificationTestSpec] = []
-            for test_type in ("null", "duplicate", "ordering", "scale", "boundary", "symmetry"):
-                sub = raw.get(test_type)
-                if not isinstance(sub, dict):
-                    continue
-                # Post-parse validation: discard incomplete specs rather than silently
-                # accepting them with empty/missing required fields.
-                if test_type == "null" and not sub.get("check_columns"):
-                    logger.warning("Discarding null test spec — missing required check_columns")
-                    continue
-                if test_type == "duplicate" and not sub.get("verification_sql"):
-                    logger.warning("Discarding duplicate test spec — missing required verification_sql")
-                    continue
-                if test_type == "ordering" and not sub.get("order_by_column"):
-                    logger.warning("Discarding ordering test spec — missing required order_by_column")
-                    continue
-                if test_type == "scale" and (sub.get("numeric_min") is None or sub.get("numeric_max") is None):
-                    logger.warning("Discarding scale test spec — missing required numeric_min or numeric_max")
-                    continue
-                if test_type == "boundary" and not (sub.get("boundary_description") and sub.get("expected_outcome")):
-                    logger.warning("Discarding boundary test spec — missing required boundary_description or expected_outcome")
-                    continue
-                if test_type == "symmetry" and not sub.get("verification_sql"):
-                    logger.warning("Discarding symmetry test spec — missing required verification_sql")
-                    continue
-                try:
-                    t = {"test_type": test_type, **sub}
-                    # The schema uses "boundary_description" (Gemini rejects "description"
-                    # as a property name — it is a reserved keyword in its schema format).
-                    # VerificationTestSpec also uses boundary_description, so no aliasing needed.
-                    # As a safety net: if the model returns the old "description" key, map it.
-                    if "description" in t and "boundary_description" not in t:
-                        t["boundary_description"] = t.pop("description")
-                    elif "description" in t:
-                        t.pop("description")  # boundary_description already present; drop duplicate
-                    specs.append(VerificationTestSpec(**t))
-                except Exception as e:
-                    logger.warning("Failed to parse %r test spec: %s", test_type, e)
+
+            # null test
+            null_spec = raw.get("null") or {}
+            if null_spec.get("applicable"):
+                null_cols = null_spec.get("check_columns")
+                if null_cols:
+                    specs.append(VerificationTestSpec(
+                        test_type="null",
+                        check_columns=null_cols,
+                        fix_hint=null_spec.get("fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("null.applicable=true but check_columns missing — skipping")
+
+            # duplicate test
+            dup_spec = raw.get("duplicate") or {}
+            if dup_spec.get("applicable"):
+                dup_sql = dup_spec.get("verification_sql")
+                if dup_sql:
+                    specs.append(VerificationTestSpec(
+                        test_type="duplicate",
+                        verification_sql=dup_sql,
+                        fix_hint=dup_spec.get("fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("duplicate.applicable=true but verification_sql missing — skipping")
+
+            # ordering test
+            ord_spec = raw.get("ordering") or {}
+            if ord_spec.get("applicable"):
+                ord_col = ord_spec.get("order_by_column")
+                if ord_col:
+                    specs.append(VerificationTestSpec(
+                        test_type="ordering",
+                        required_sql_keywords=ord_spec.get("required_sql_keywords") or ["ORDER BY"],
+                        order_by_column=ord_col,
+                        order_by_direction=ord_spec.get("order_by_direction"),
+                        order_limit=ord_spec.get("order_limit"),
+                        fix_hint=ord_spec.get("fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("ordering.applicable=true but order_by_column missing — skipping")
+
+            # scale test
+            scale_spec = raw.get("scale") or {}
+            if scale_spec.get("applicable"):
+                s_min = scale_spec.get("numeric_min")
+                s_max = scale_spec.get("numeric_max")
+                if s_min is not None and s_max is not None:
+                    specs.append(VerificationTestSpec(
+                        test_type="scale",
+                        numeric_min=s_min,
+                        numeric_max=s_max,
+                        fix_hint=scale_spec.get("fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("scale.applicable=true but numeric_min/max missing — skipping")
+
+            # boundary test
+            boundary_spec = raw.get("boundary") or {}
+            if boundary_spec.get("applicable"):
+                b_desc = boundary_spec.get("boundary_description")
+                b_outcome = boundary_spec.get("expected_outcome")
+                if b_desc and b_outcome:
+                    specs.append(VerificationTestSpec(
+                        test_type="boundary",
+                        boundary_description=b_desc,
+                        expected_outcome=b_outcome,
+                        fix_hint=boundary_spec.get("fix_hint") or "",
+                    ))
+                else:
+                    logger.warning("boundary.applicable=true but boundary_description/expected_outcome missing — skipping")
+
             return specs
         except LLMMalformedToolError as exc:
+            # LLMMalformedToolError can still occur from other tool-use paths (grain,
+            # column_alignment) but should be extremely rare for JSON mode.  Keep the
+            # handler for safety — it will surface if something unexpected happens.
             logger.warning("Optional tests MALFORMED_FUNCTION_CALL: %s — returning empty", exc)
             return []
         except LLMError as exc:
@@ -311,34 +342,31 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         self,
         question: str,
         evidence: str,
-        schema: str,
     ) -> VerificationTestSpec:
         """
         Dedicated LLM call (model_fast) that reasons about the expected number of
         SELECT columns for this question.
 
         Returns a VerificationTestSpec with test_type='column_alignment'.
-        Never raises — falls back to expected_column_count=1 on any error.
+        Never raises — falls back to expected_column_count=None on any error.
         """
         q = sanitize_prompt_text(question)
         ev = sanitize_prompt_text(evidence or "None")
-        schema_abbrev = sanitize_prompt_text(schema[:2000])
 
         user_msg = (
             f"Question: {q}\n"
-            f"Evidence: {ev}\n\n"
-            f"Database Schema (abbreviated):\n{schema_abbrev}\n\n"
+            f"Domain context (not output columns): {ev}\n\n"
             "How many SELECT columns must a correct SQL answer to this question produce?"
         )
 
         count: Optional[int] = None
         reasoning = "Default fallback"
         column_descriptions: list[str] = []
-        confidence: Optional[str] = "medium"
+        confidence: Optional[str] = "low"  # safe fallback: skip on any error
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[_COLUMN_ALIGNMENT_SYSTEM],
                 messages=[{"role": "user", "content": user_msg}],
                 tools=[_COLUMN_ALIGNMENT_TOOL],
@@ -364,11 +392,11 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
                     column_descriptions = raw_descs
                 elif isinstance(raw_descs, list) and raw_descs:
                     logger.warning(
-                        "column_descriptions length %d != expected_column_count %d — truncating",
+                        "column_descriptions length %d != expected_column_count %d — discarding",
                         len(raw_descs),
                         count,
                     )
-                    column_descriptions = raw_descs[:count]
+                    column_descriptions = []  # mismatch means descriptions are unreliable
                 else:
                     column_descriptions = []
             else:
@@ -398,48 +426,66 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             fix_hint=fix_hint,
         )
 
+    async def generate_grain_plan(
+        self,
+        question: str,
+        evidence: str,
+        s1_ddl: str,
+        s2_ddl: str,
+    ) -> list[VerificationTestSpec]:
+        """Generate the grain spec only. Called before the grain fix phase.
+
+        Returns a one-element list containing the grain VerificationTestSpec.
+        Falls back to a default grain spec on any LLM failure.
+        """
+        try:
+            grain_spec = await self._generate_grain_spec(question, evidence, s2_ddl)
+        except Exception as exc:
+            logger.warning("Grain spec raised unexpectedly: %s — using default", exc)
+            grain_spec = _default_grain_spec()
+        return [grain_spec]
+
+    async def generate_optional_plan(
+        self,
+        question: str,
+        evidence: str,
+        s1_ddl: str,
+        s2_ddl: str,
+    ) -> list[VerificationTestSpec]:
+        """Generate optional test specs. Called AFTER the grain fix phase.
+
+        Returns specs for: null, duplicate, ordering, scale, boundary.
+        Returns an empty list on any LLM failure.
+        """
+        try:
+            optional_specs = await self._generate_optional_tests(question, evidence, s2_ddl)
+        except Exception as exc:
+            logger.warning("Optional tests raised unexpectedly: %s — returning empty", exc)
+            optional_specs = []
+        return optional_specs
+
     async def generate_plan(
         self,
         question: str,
         evidence: str,
-        schema: str,
+        s1_ddl: str,
+        s2_ddl: str,
     ) -> list[VerificationTestSpec]:
         """
         Generate all applicable verification tests for this question.
 
-        Runs three LLM calls concurrently via asyncio.gather():
-          1. _generate_grain_spec()       — model_fast: grain test only
-          2. _generate_optional_tests()   — model_powerful: null/duplicate/ordering/scale/boundary/symmetry
-          3. _generate_column_alignment_spec() — model_fast: dedicated column count
+        Runs grain spec generation first, then optional tests sequentially.
+        Grain must come before optional so the plan ordering is consistent with
+        the fix_candidates() two-phase execution model.
 
-        Returns specs ordered: grain first, column_alignment second, then optional tests.
+        s1_ddl and s2_ddl are the schema-linked subsets from Op 6; no character
+        truncation is applied — the linked schemas are already compact and question-specific.
+
+        Returns specs ordered: grain first, then optional tests.
         """
-        grain_task = self._generate_grain_spec(question, evidence, schema)
-        optional_task = self._generate_optional_tests(question, evidence, schema)
-        col_task = self._generate_column_alignment_spec(question, evidence, schema)
-
-        results = await asyncio.gather(grain_task, optional_task, col_task, return_exceptions=True)
-        grain_spec, optional_specs, col_spec = results[0], results[1], results[2]
-
-        if isinstance(grain_spec, Exception):
-            logger.warning("Grain spec raised unexpectedly: %s — using default", grain_spec)
-            grain_spec = _default_grain_spec()
-
-        if isinstance(optional_specs, Exception):
-            logger.warning("Optional tests raised unexpectedly: %s — returning empty", optional_specs)
-            optional_specs = []
-
-        if isinstance(col_spec, Exception):
-            logger.warning(
-                "Column alignment spec raised unexpectedly: %s — skipping count check", col_spec
-            )
-            col_spec = VerificationTestSpec(
-                test_type="column_alignment",
-                expected_column_count=None,
-                column_alignment_confidence="medium",
-            )
-
-        return [grain_spec, col_spec, *optional_specs]
+        grain_specs = await self.generate_grain_plan(question, evidence, s1_ddl, s2_ddl)
+        optional_specs = await self.generate_optional_plan(question, evidence, s1_ddl, s2_ddl)
+        return [*grain_specs, *optional_specs]
 
     async def evaluate_candidate(
         self,
@@ -490,7 +536,6 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             results.append(result)
 
         all_pass = all(r.status in ("pass", "skip", "error") for r in results)
-        adjustment = self._compute_adjustment(results)
         failure_hints = [
             f"{r.test_type.upper()} TEST FAILED: {r.actual_outcome}  "
             f"Hint: {self._get_hint(r.test_type, specs)}"
@@ -501,7 +546,6 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
             candidate_id=candidate_id,
             test_results=results,
             all_pass=all_pass,
-            confidence_adjustment=adjustment,
             failure_hints=failure_hints,
         )
 
@@ -535,8 +579,6 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
                 return await self._eval_column_alignment(spec, sql, exec_result)
             elif tt == "boundary":
                 return await self._eval_boundary(spec, sql)
-            elif tt == "symmetry":
-                return self._eval_symmetry(spec, exec_result, db_path)
             else:
                 return VerificationTestResult(
                     test_type=tt,
@@ -660,7 +702,7 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
         try:
             client = get_client()
             response = await client.generate(
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 system=[CacheableText(text="You are an SQL quality analyst.", cache=False)],
                 messages=[{"role": "user", "content": prompt}],
                 tools=[_boundary_judgment_tool],
@@ -707,29 +749,3 @@ class QueryVerifier(CheapEvaluatorMixin, ExpensiveEvaluatorMixin):
                 is_critical=False,
             )
 
-    # ------------------------------------------------------------------
-    # Confidence adjustment
-    # ------------------------------------------------------------------
-
-    def _compute_adjustment(
-        self,
-        results: list[VerificationTestResult],
-    ) -> float:
-        """Compute confidence score adjustment from test results."""
-        if not results:
-            return 0.0
-
-        _CRITICAL = {"grain", "duplicate", "column_alignment"}
-        adjustment = 0.0
-        for r in results:
-            if r.status == "fail":
-                adjustment += _PENALTY_CRITICAL if r.test_type in _CRITICAL else _PENALTY_MINOR
-
-        # Bonus if all non-error tests passed
-        non_error = [r for r in results if r.status != "error"]
-        if non_error and all(r.status in ("pass", "skip") for r in non_error):
-            passed = [r for r in non_error if r.status == "pass"]
-            if passed:
-                adjustment = min(adjustment + _BONUS_ALL_PASS, _MAX_BONUS)
-
-        return adjustment

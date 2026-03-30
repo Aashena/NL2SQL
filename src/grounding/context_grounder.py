@@ -177,7 +177,7 @@ async def ground_context(
 
     try:
         response = await client.generate(
-            model=settings.model_fast,
+            model=settings.model_fast_list,
             system=[CacheableText(text=_SYSTEM_PROMPT, cache=True)],
             messages=[{"role": "user", "content": user_message}],
             tools=[_EXTRACT_GROUNDING_TOOL],
@@ -281,7 +281,7 @@ async def ground_context(
     # model load writes to a broken stdout/stderr pipe. Log as CRITICAL so it
     # surfaces clearly; downstream stages continue with empty few-shot context.
     try:
-        few_shot_examples = example_store.query(question, db_id=db_id, top_k=8)
+        few_shot_examples = example_store.query(question, db_id=db_id, top_k=10)
     except OSError as exc:
         logger.critical(
             "ExampleStore.query() OS error (broken pipe?): %s — "

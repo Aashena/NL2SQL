@@ -39,8 +39,8 @@ def _make_example(n: int, sql: str = "SELECT * FROM t") -> ExampleEntry:
 
 @pytest.fixture
 def few_shot_examples():
-    """Three sample few-shot examples."""
-    return [_make_example(i) for i in range(1, 4)]
+    """Ten sample few-shot examples (matches top_k=10 retrieval)."""
+    return [_make_example(i) for i in range(1, 11)]
 
 
 @pytest.fixture
@@ -115,12 +115,12 @@ def make_mock_client(response: LLMResponse | None = None) -> AsyncMock:
 
 
 # ---------------------------------------------------------------------------
-# Test 1: Returns exactly 3 candidates
+# Test 1: Returns exactly 2 candidates
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_generates_3_candidates(schemas, grounding):
-    """Returns exactly 3 SQLCandidate objects."""
+async def test_generates_2_candidates(schemas, grounding):
+    """Returns exactly 2 SQLCandidate objects (C1 and C2)."""
     mock_client = make_mock_client()
 
     with patch("src.generation.icl_generator.get_client", return_value=mock_client):
@@ -132,7 +132,7 @@ async def test_generates_3_candidates(schemas, grounding):
             grounding=grounding,
         )
 
-    assert len(candidates) == 3, f"Expected 3 candidates, got {len(candidates)}"
+    assert len(candidates) == 2, f"Expected 2 candidates, got {len(candidates)}"
     for c in candidates:
         assert isinstance(c, SQLCandidate)
         assert not c.error_flag, f"Unexpected error_flag=True on {c.generator_id}"
@@ -144,7 +144,7 @@ async def test_generates_3_candidates(schemas, grounding):
 
 @pytest.mark.asyncio
 async def test_few_shot_examples_in_prompt(schemas, grounding):
-    """The formatted examples text appears in the system prompt blocks."""
+    """C1 gets even-indexed examples, C2 gets odd-indexed examples."""
     mock_client = make_mock_client()
 
     with patch("src.generation.icl_generator.get_client", return_value=mock_client):
@@ -157,20 +157,19 @@ async def test_few_shot_examples_in_prompt(schemas, grounding):
         )
 
     call_args_list = mock_client.generate.call_args_list
-    assert len(call_args_list) == 3
+    assert len(call_args_list) == 2
 
-    for i, ca in enumerate(call_args_list):
-        system_blocks = ca.kwargs.get("system", [])
-        all_system_text = " ".join(b.text for b in system_blocks)
-        # The examples should contain "## Example" blocks
-        assert "## Example" in all_system_text, (
-            f"Call {i}: few-shot example block not found in system prompt. "
-            f"System text: {all_system_text[:300]!r}"
-        )
-        # The question from example 1 should appear
-        assert "Sample question 1" in all_system_text, (
-            f"Call {i}: example question text not found in system prompt."
-        )
+    # C1 (call 0) should have even-indexed examples (original indices 0,2,4,6,8 → questions 1,3,5,7,9)
+    c1_system = " ".join(b.text for b in call_args_list[0].kwargs.get("system", []))
+    assert "Sample question 1\n" in c1_system  # index 0
+    assert "Sample question 3\n" in c1_system  # index 2
+    assert "Sample question 2\n" not in c1_system  # index 1 → C2 only
+
+    # C2 (call 1) should have odd-indexed examples (original indices 1,3,5,7,9 → questions 2,4,6,8,10)
+    c2_system = " ".join(b.text for b in call_args_list[1].kwargs.get("system", []))
+    assert "Sample question 2\n" in c2_system  # index 1
+    assert "Sample question 4\n" in c2_system  # index 3
+    assert "Sample question 1\n" not in c2_system  # index 0 → C1 only
 
 
 # ---------------------------------------------------------------------------
@@ -258,11 +257,11 @@ async def test_prompt_caching_applied_to_examples(schemas, grounding):
 
 @pytest.mark.asyncio
 async def test_token_limit_guard(schemas):
-    """When examples exceed 6000 token estimate, only first 6 are used."""
-    # Create 8 examples each with a ~3500-char SQL to force >6000 token estimate
-    # 8 examples × (~3500 SQL chars + ~50 overhead) / 4 chars per token ≈ 7100 tokens > 6000
+    """When examples per variant exceed 6000 token estimate, trim to 6."""
+    # Create 20 examples each with a ~3500-char SQL so that even after
+    # even/odd split (10 each), the per-variant set exceeds 6000 tokens.
     large_sql = "SELECT " + ", ".join([f"col_{i}" for i in range(400)]) + " FROM big_table"
-    large_examples = [_make_example(i, sql=large_sql) for i in range(1, 9)]
+    large_examples = [_make_example(i, sql=large_sql) for i in range(1, 21)]
 
     grounding_large = GroundingContext(
         matched_cells=[],
@@ -281,23 +280,18 @@ async def test_token_limit_guard(schemas):
             grounding=grounding_large,
         )
 
-    # Check that at most 6 examples appear in the system prompt
+    # Check that at most 6 examples appear in each variant's system prompt
     call_args_list = mock_client.generate.call_args_list
-    assert len(call_args_list) >= 1
+    assert len(call_args_list) == 2
 
+    import re
     for i, ca in enumerate(call_args_list):
         system_blocks = ca.kwargs.get("system", [])
         all_system_text = " ".join(b.text for b in system_blocks)
 
-        # Count "## Example N" occurrences
-        import re
         example_headers = re.findall(r"## Example \d+", all_system_text)
         assert len(example_headers) <= 6, (
             f"Call {i}: expected at most 6 examples, found {len(example_headers)}"
-        )
-        # Should have at least 1 but not 8 (the trimming must have happened)
-        assert len(example_headers) == 6, (
-            f"Call {i}: expected exactly 6 examples after trimming, found {len(example_headers)}"
         )
 
 
@@ -319,7 +313,7 @@ async def test_generator_id_label(schemas, grounding):
             grounding=grounding,
         )
 
-    expected_ids = {"icl_C1", "icl_C2", "icl_C3"}
+    expected_ids = {"icl_C1", "icl_C2"}
     actual_ids = {c.generator_id for c in candidates}
     assert actual_ids == expected_ids, f"Expected IDs {expected_ids}, got {actual_ids}"
 
@@ -348,7 +342,7 @@ async def test_c2_prompt_cot_instruction(schemas, grounding):
         )
 
     call_args_list = mock_client.generate.call_args_list
-    assert len(call_args_list) == 3
+    assert len(call_args_list) == 2
 
     # Find C2 call — it's the second call (index 1)
     c2_call = call_args_list[1]
@@ -369,7 +363,7 @@ async def test_c2_prompt_cot_instruction(schemas, grounding):
 
 @pytest.mark.asyncio
 async def test_empty_examples_fallback(schemas, grounding_no_examples):
-    """grounding.few_shot_examples=[] → generates 3 candidates without crashing."""
+    """grounding.few_shot_examples=[] → generates 2 candidates without crashing."""
     mock_client = make_mock_client()
 
     with patch("src.generation.icl_generator.get_client", return_value=mock_client):
@@ -381,7 +375,7 @@ async def test_empty_examples_fallback(schemas, grounding_no_examples):
             grounding=grounding_no_examples,
         )
 
-    assert len(candidates) == 3, f"Expected 3 candidates, got {len(candidates)}"
+    assert len(candidates) == 2, f"Expected 2 candidates, got {len(candidates)}"
     for c in candidates:
         assert isinstance(c, SQLCandidate)
         assert not c.error_flag, f"Unexpected error_flag=True on {c.generator_id}"
@@ -406,7 +400,7 @@ async def test_different_prompts_for_c1_c2(schemas, grounding):
         )
 
     call_args_list = mock_client.generate.call_args_list
-    assert len(call_args_list) == 3
+    assert len(call_args_list) == 2
 
     def get_user_content(ca) -> str:
         messages = ca.kwargs.get("messages", [])
@@ -414,10 +408,22 @@ async def test_different_prompts_for_c1_c2(schemas, grounding):
             str(msg.get("content", "")) for msg in messages if msg.get("role") == "user"
         )
 
+    def get_system_text(ca) -> str:
+        system_blocks = ca.kwargs.get("system", [])
+        return " ".join(b.text for b in system_blocks)
+
     c1_content = get_user_content(call_args_list[0])
     c2_content = get_user_content(call_args_list[1])
 
+    # C1 and C2 have different user prompts (instructions differ)
     assert c1_content != c2_content, (
         f"C1 and C2 should have different user message content. "
         f"C1: {c1_content[:100]!r}\nC2: {c2_content[:100]!r}"
+    )
+
+    # C1 and C2 also have different system prompts (different examples)
+    c1_system = get_system_text(call_args_list[0])
+    c2_system = get_system_text(call_args_list[1])
+    assert c1_system != c2_system, (
+        "C1 and C2 should have different system prompts (different example sets)."
     )

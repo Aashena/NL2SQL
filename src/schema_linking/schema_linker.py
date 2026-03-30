@@ -559,8 +559,12 @@ async def link_schema(
     # Catch OSError (includes BrokenPipeError) from SentenceTransformer model
     # load writing to a broken stdout/stderr pipe. Log as CRITICAL; fall back
     # to an empty candidate list so the S1/S2 LLM calls use full DDL context.
+    # Combine question and evidence into a single query so FAISS produces one
+    # unified ranking rather than two separate lists that are concatenated.
+    faiss_query = f"{question} {evidence}".strip() if evidence and evidence.strip() else question
+
     try:
-        faiss_results: list["FieldMatch"] = faiss_index.query(question, top_k=settings.schema_linker_faiss_top_k)
+        faiss_results: list["FieldMatch"] = faiss_index.query(faiss_query, top_k=settings.schema_linker_faiss_top_k)
     except OSError as exc:
         logger.critical(
             "FAISS pre-filter query OS error (broken pipe?): %s — "

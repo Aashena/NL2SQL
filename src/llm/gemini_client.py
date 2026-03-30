@@ -14,18 +14,20 @@ Features:
 
 import asyncio
 import hashlib
+import json as _json
 import logging
 import os
 from typing import Any, Optional
 
 from tenacity import (
     retry,
+    retry_if_exception,
     retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
 )
 
-from src.llm.base import CacheableText, LLMClient, LLMError, LLMMalformedToolError, LLMRateLimitError, LLMResponse, ThinkingConfig, ToolParam
+from src.llm.base import CacheableText, LLMClient, LLMError, LLMMalformedToolError, LLMOverloadedError, LLMRateLimitError, LLMResponse, ThinkingConfig, ToolParam
 from src.monitoring.fallback_tracker import FallbackEvent, get_tracker
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,18 @@ def _is_rate_limit_error(exc: Exception) -> bool:
         pass
     s = str(exc).lower()
     return "resource_exhausted" in s or "429" in s or "quota" in s
+
+
+def _is_overloaded_error(exc: Exception) -> bool:
+    """Return True if exc is a Gemini 503 / service unavailable / overloaded error."""
+    try:
+        from google.api_core.exceptions import ServiceUnavailable  # type: ignore[import]
+        if isinstance(exc, ServiceUnavailable):
+            return True
+    except ImportError:
+        pass
+    s = str(exc).lower()
+    return "503" in s or "service unavailable" in s or "overloaded" in s
 
 
 class GeminiClient(LLMClient):
@@ -87,6 +101,7 @@ class GeminiClient(LLMClient):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         from google.genai import types  # type: ignore[import]
 
@@ -115,9 +130,15 @@ class GeminiClient(LLMClient):
         #   (a) all system blocks are cacheable (no non_cacheable_blocks) — avoids
         #       the system_instruction conflict
         #   (b) no explicit tools are needed — avoids the tools/tool_config conflict
+        #   (c) response_schema is not set — JSON mode also conflicts with caching
         # Schema linker (has tools) and any mixed-block caller bypass caching here;
         # the fallback path below sends everything as a plain system_instruction.
-        can_use_cache = bool(cacheable_blocks) and not non_cacheable_blocks and not tool_defs
+        can_use_cache = (
+            bool(cacheable_blocks)
+            and not non_cacheable_blocks
+            and not tool_defs
+            and response_schema is None
+        )
 
         cache_name: Optional[str] = None
         if can_use_cache:
@@ -145,17 +166,20 @@ class GeminiClient(LLMClient):
                     if cache_name is not None:
                         self._cache_store[cache_key] = cache_name
 
-        # --- Build tool/tool_config kwargs (omit entirely when no tools) ---
+        # --- Build tool/tool_config kwargs (omit entirely when no tools or JSON mode) ---
+        # When response_schema is set, we use Gemini's native JSON mode (constrained
+        # token decoding) instead of tool calling.  Tool defs and tool_config must be
+        # absent in that case — the two modes are mutually exclusive in the Gemini API.
         tool_kwargs: dict = {
             "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
-        if tool_defs:
+        if tool_defs and response_schema is None:
             tool_kwargs["tools"] = [types.Tool(function_declarations=tool_defs)]
             tool_kwargs["tool_config"] = tool_config
 
         # --- Build GenerateContentConfig ---
         if cache_name is not None:
-            # can_use_cache guarantees: no non_cacheable_blocks, no tool_defs.
+            # can_use_cache guarantees: no non_cacheable_blocks, no tool_defs, no response_schema.
             # GenerateContent must only set cached_content — no system_instruction or tools.
             gen_config = types.GenerateContentConfig(
                 cached_content=cache_name,
@@ -173,6 +197,14 @@ class GeminiClient(LLMClient):
                 temperature=temperature,
                 **tool_kwargs,
             )
+
+        # --- Attach JSON mode when response_schema is provided ---
+        # response_mime_type + response_schema enables Gemini's constrained token
+        # decoding: the model can only emit tokens that form valid JSON matching
+        # the schema.  MALFORMED_FUNCTION_CALL is impossible in this mode.
+        if response_schema is not None:
+            gen_config.response_mime_type = "application/json"
+            gen_config.response_schema = _sanitize_schema_for_gemini(response_schema)
 
         if thinking and thinking.enabled:
             gen_config.thinking_config = types.ThinkingConfig(
@@ -225,6 +257,27 @@ class GeminiClient(LLMClient):
                     raw = await self._call_with_retry(model=model, contents=contents, config=gen_config)
                 parsed = _parse_response(raw)
 
+            # --- Normalize JSON mode response into tool_inputs[0] ---
+            # When response_schema is set, Gemini returns the structured output as
+            # plain text (valid JSON string) rather than a function_call part.
+            # Normalize it into tool_inputs[0] so all callers access structured data
+            # via response.tool_inputs[0] regardless of whether tools or JSON mode
+            # was used.
+            if response_schema is not None and not parsed.tool_inputs and parsed.text:
+                try:
+                    parsed = LLMResponse(
+                        tool_inputs=[_json.loads(parsed.text)],
+                        text=None,
+                        thinking=parsed.thinking,
+                        input_tokens=parsed.input_tokens,
+                        output_tokens=parsed.output_tokens,
+                        finish_reason=parsed.finish_reason,
+                    )
+                except _json.JSONDecodeError as exc:
+                    raise LLMError(
+                        f"Gemini JSON mode returned non-JSON text: {parsed.text!r}"
+                    ) from exc
+
             return parsed
         except LLMError:
             raise
@@ -232,6 +285,10 @@ class GeminiClient(LLMClient):
             if _is_rate_limit_error(exc):
                 raise LLMRateLimitError(
                     f"Gemini rate limit after retries (model={model}): {exc}"
+                ) from exc
+            if _is_overloaded_error(exc):
+                raise LLMOverloadedError(
+                    f"Gemini overloaded after retries (model={model}): {exc}"
                 ) from exc
             raise LLMError(f"Gemini API call failed after retries: {exc}") from exc
 
@@ -267,7 +324,7 @@ class GeminiClient(LLMClient):
             return None
 
     @retry(
-        retry=retry_if_exception_type(Exception),
+        retry=retry_if_exception(lambda exc: not _is_rate_limit_error(exc)),
         wait=wait_exponential(multiplier=1, min=2, max=30),
         stop=stop_after_attempt(3),
         reraise=True,

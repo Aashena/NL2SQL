@@ -36,8 +36,12 @@ from src.config.settings import settings
 from src.grounding.context_grounder import ground_context, GroundingContext
 from src.schema_linking.schema_linker import link_schema, LinkedSchemas
 from src.generation.reasoning_generator import ReasoningGenerator
-from src.generation.standard_generator import StandardAndComplexGenerator
+from src.generation.standard_generator import StandardGenerator
 from src.generation.icl_generator import ICLGenerator
+from src.generation.cot_review_generator import CotReviewGenerator
+from src.generation.decomposition_generator import DecompositionGenerator
+from src.generation.review_generator import ReviewGenerator
+from src.generation.semantic_generator import SemanticGenerator
 from src.fixing.query_fixer import QueryFixer
 from src.selection.adaptive_selector import AdaptiveSelector
 
@@ -82,6 +86,7 @@ class PipelineResult:
     candidates_evaluated: int
     generator_wins: dict        # generator_id → win count (from tournament)
     total_cost_estimate: float  # best-effort cost estimate (always 0.0 for now)
+    cluster_votes: dict = field(default_factory=dict)  # generator_id → total votes (majority voting)
 
 
 @dataclass
@@ -105,8 +110,12 @@ class QuestionContext:
 # ---------------------------------------------------------------------------
 
 _reasoning_generator = ReasoningGenerator()
-_standard_generator = StandardAndComplexGenerator()
+_standard_generator = StandardGenerator()
 _icl_generator = ICLGenerator()
+_cot_review_generator = CotReviewGenerator()
+_decomposition_generator = DecompositionGenerator()
+_review_generator = ReviewGenerator()
+_semantic_generator = SemanticGenerator()
 _query_fixer = QueryFixer()
 _adaptive_selector = AdaptiveSelector()
 
@@ -357,19 +366,96 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
             ),
             "icl",
         ),
+        _timed_generate(
+            _cot_review_generator.generate(
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                grounding=grounding,
+            ),
+            "cot_review",
+        ),
+        _timed_generate(
+            _decomposition_generator.generate(
+                question=question,
+                evidence=evidence,
+                schemas=schemas,
+                grounding=grounding,
+            ),
+            "decomposition",
+        ),
     )
 
     # Flatten all candidate lists; empty lists from timed-out generators are skipped.
     candidates = [c for sublist in gen_results for c in sublist]
     logger.info(
         "[%s] Op 7: %d total candidates generated "
-        "(%d reasoning, %d standard/complex, %d ICL)",
+        "(%d reasoning, %d standard, %d ICL, %d cot_review, %d decomposition)",
         db_id,
         len(candidates),
         len(gen_results[0]),
         len(gen_results[1]),
         len(gen_results[2]),
+        len(gen_results[3]),
+        len(gen_results[4]),
     )
+
+    # -----------------------------------------------------------------------
+    # Op 7.5: Review Generation (Generator E) + Semantic Review (Generator F)
+    #         Both run in parallel on the same candidate pool.
+    #         Skipped if disabled via DISABLED_GENERATORS env var.
+    # -----------------------------------------------------------------------
+    e_disabled = "E" in settings.disabled_generators_set
+    f_disabled = "F" in settings.disabled_generators_set
+    review_results: list = []
+    semantic_results: list = []
+
+    if e_disabled and f_disabled:
+        logger.info("[%s] Op 7.5: Skipped (generators E, F disabled)", db_id)
+    else:
+        logger.info("[%s] Op 7.5: Review + Semantic generation (parallel) …", db_id)
+        tasks = []
+        task_names: list[str] = []
+        if not e_disabled:
+            tasks.append(_timed_generate(
+                _review_generator.generate(
+                    candidates=candidates,
+                    question=question,
+                    evidence=evidence,
+                    schemas=schemas,
+                    db_path=db_path,
+                ),
+                "review",
+            ))
+            task_names.append("review")
+        if not f_disabled:
+            tasks.append(_timed_generate(
+                _semantic_generator.generate(
+                    candidates=candidates,
+                    question=question,
+                    evidence=evidence,
+                    schemas=schemas,
+                    db_path=db_path,
+                ),
+                "semantic",
+            ))
+            task_names.append("semantic")
+
+        results_75 = await asyncio.gather(*tasks)
+        if "review" in task_names:
+            review_results = results_75[task_names.index("review")]
+        if "semantic" in task_names:
+            semantic_results = results_75[task_names.index("semantic")]
+
+        candidates.extend(review_results)
+        candidates.extend(semantic_results)
+        logger.info(
+            "[%s] Op 7.5: %d review + %d semantic candidates (total now %d)",
+            db_id,
+            len(review_results),
+            len(semantic_results),
+            len(candidates),
+        )
 
     # -----------------------------------------------------------------------
     # Op 8: Query Fixer
@@ -390,11 +476,40 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
     )
 
     # -----------------------------------------------------------------------
+    # Filter: drop candidates that failed verification and could not be fixed
+    # -----------------------------------------------------------------------
+    _passed = [
+        c for c in fixed_candidates
+        if c.execution_result.success
+        and not c.execution_result.is_empty
+        and (c.verification_results is None or c.verification_results.all_pass)
+    ]
+    if _passed:
+        if len(_passed) < len(fixed_candidates):
+            logger.info(
+                "[%s] Op 8→9 filter: %d/%d candidates passed verification; "
+                "dropping %d that could not be fixed",
+                db_id,
+                len(_passed),
+                len(fixed_candidates),
+                len(fixed_candidates) - len(_passed),
+            )
+        candidates_for_selection = _passed
+    else:
+        logger.warning(
+            "[%s] Op 8→9 filter: no candidate passed verification — "
+            "passing all %d to selector as fallback",
+            db_id,
+            len(fixed_candidates),
+        )
+        candidates_for_selection = fixed_candidates
+
+    # -----------------------------------------------------------------------
     # Op 9: Adaptive Selection
     # -----------------------------------------------------------------------
     logger.info("[%s] Op 9: Selecting best SQL …", db_id)
     selection = await _adaptive_selector.select(
-        candidates=fixed_candidates,
+        candidates=candidates_for_selection,
         question=question,
         evidence=evidence,
         schemas=schemas,
@@ -415,4 +530,5 @@ async def _answer_from_context_inner(ctx: QuestionContext) -> PipelineResult:
         candidates_evaluated=selection.candidates_evaluated,
         generator_wins=selection.tournament_wins,
         total_cost_estimate=0.0,
+        cluster_votes=selection.cluster_votes,
     )

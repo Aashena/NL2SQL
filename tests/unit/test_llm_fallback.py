@@ -3,8 +3,10 @@ Tests for the model fallback mechanism.
 
 Covers:
 - Base class fallback loop (str model, list model, rate-limit vs other errors)
-- AnthropicClient: LLMRateLimitError raised on anthropic.RateLimitError
-- GeminiClient: _is_rate_limit_error helper
+- Overloaded (503/529) vs rate limit (429) differentiation
+- Session-level blacklisting for rate-limited models
+- AnthropicClient: LLMRateLimitError / LLMOverloadedError detection
+- GeminiClient: _is_rate_limit_error / _is_overloaded_error helpers
 - Settings: comma-separated model tier parsing
 """
 
@@ -17,13 +19,23 @@ from src.llm.base import (
     LLMClient,
     LLMError,
     LLMMalformedToolError,
+    LLMOverloadedError,
     LLMRateLimitError,
     LLMResponse,
     ToolParam,
+    reset_rate_limited_models,
     sanitize_prompt_text,
 )
 from src.llm.anthropic_client import AnthropicClient
-from src.llm.gemini_client import _is_rate_limit_error
+from src.llm.gemini_client import _is_overloaded_error, _is_rate_limit_error
+
+
+@pytest.fixture(autouse=True)
+def _reset_blacklist():
+    """Reset the session-level model blacklist before and after every test."""
+    reset_rate_limited_models()
+    yield
+    reset_rate_limited_models()
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +194,134 @@ class TestFallbackLoop:
 
 
 # ---------------------------------------------------------------------------
-# Tests: AnthropicClient raises LLMRateLimitError on anthropic.RateLimitError
+# Tests: overloaded (503/529) vs rate limit (429) differentiation
+# ---------------------------------------------------------------------------
+
+class TestOverloadedVsRateLimit:
+
+    async def test_overloaded_falls_back_without_blacklist(self):
+        """503 on m1 → m2 succeeds; m1 is NOT blacklisted for future calls."""
+        from src.llm.base import _rate_limited_models
+
+        client = StubClient([
+            LLMOverloadedError("m1 overloaded"),
+            _ok_response(),
+        ])
+        response = await client.generate(
+            model=["m1", "m2"],
+            system=_make_system(),
+            messages=_make_messages(),
+            tools=[_make_tool()],
+        )
+        assert response.tool_inputs == [{"result": "ok"}]
+        assert client.call_args == ["m1", "m2"]
+        # m1 should NOT be blacklisted (transient error)
+        assert "m1" not in _rate_limited_models
+
+    async def test_rate_limit_blacklists_model_for_session(self):
+        """429 on m1 → m1 is blacklisted; next generate() call skips m1."""
+        from src.llm.base import _rate_limited_models
+
+        # First call: m1 rate-limited, falls back to m2
+        client = StubClient([
+            LLMRateLimitError("m1 rate limited"),
+            _ok_response(),
+            # Second call: m1 is blacklisted, goes straight to m2
+            _ok_response(),
+        ])
+        await client.generate(
+            model=["m1", "m2"],
+            system=_make_system(),
+            messages=_make_messages(),
+            tools=[_make_tool()],
+        )
+        assert "m1" in _rate_limited_models
+
+        # Second call: m1 should be skipped
+        await client.generate(
+            model=["m1", "m2"],
+            system=_make_system(),
+            messages=_make_messages(),
+            tools=[_make_tool()],
+        )
+        # m1 was called once (first call), m2 twice (both calls)
+        assert client.call_args == ["m1", "m2", "m2"]
+
+    async def test_all_blacklisted_tries_original_list(self):
+        """When all models are blacklisted, falls back to original list."""
+        from src.llm.base import _rate_limited_models
+        _rate_limited_models.add("m1")
+        _rate_limited_models.add("m2")
+
+        client = StubClient([_ok_response()])
+        response = await client.generate(
+            model=["m1", "m2"],
+            system=_make_system(),
+            messages=_make_messages(),
+            tools=[_make_tool()],
+        )
+        assert response.tool_inputs == [{"result": "ok"}]
+        # Should try m1 first since all are blacklisted (fallback to original list)
+        assert client.call_args == ["m1"]
+
+    async def test_mixed_overloaded_and_rate_limit(self):
+        """m1 overloaded → m2 rate limited → m3 succeeds; only m2 blacklisted."""
+        from src.llm.base import _rate_limited_models
+
+        client = StubClient([
+            LLMOverloadedError("m1 overloaded"),
+            LLMRateLimitError("m2 rate limited"),
+            _ok_response(),
+        ])
+        response = await client.generate(
+            model=["m1", "m2", "m3"],
+            system=_make_system(),
+            messages=_make_messages(),
+            tools=[_make_tool()],
+        )
+        assert response.tool_inputs == [{"result": "ok"}]
+        assert client.call_args == ["m1", "m2", "m3"]
+        assert "m1" not in _rate_limited_models  # transient, not blacklisted
+        assert "m2" in _rate_limited_models       # permanent, blacklisted
+
+    async def test_overloaded_error_is_subclass_of_llm_error(self):
+        """LLMOverloadedError is a subclass of LLMError."""
+        assert issubclass(LLMOverloadedError, LLMError)
+        assert not issubclass(LLMOverloadedError, LLMRateLimitError)
+
+    async def test_overloaded_on_all_models_raises_overloaded_error(self):
+        """All models overloaded → raises LLMOverloadedError."""
+        client = StubClient([
+            LLMOverloadedError("m1 overloaded"),
+            LLMOverloadedError("m2 overloaded"),
+        ])
+        with pytest.raises(LLMOverloadedError):
+            await client.generate(
+                model=["m1", "m2"],
+                system=_make_system(),
+                messages=_make_messages(),
+                tools=[_make_tool()],
+            )
+
+    async def test_blacklisted_model_skipped_in_list(self):
+        """A blacklisted model is skipped when other models are available."""
+        from src.llm.base import _rate_limited_models
+        _rate_limited_models.add("m2")
+
+        client = StubClient([_ok_response()])
+        response = await client.generate(
+            model=["m1", "m2", "m3"],
+            system=_make_system(),
+            messages=_make_messages(),
+            tools=[_make_tool()],
+        )
+        assert response.tool_inputs == [{"result": "ok"}]
+        # m2 should be skipped; m1 succeeds directly
+        assert client.call_args == ["m1"]
+
+
+# ---------------------------------------------------------------------------
+# Tests: AnthropicClient raises LLMRateLimitError / LLMOverloadedError
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
@@ -267,9 +406,45 @@ class TestAnthropicRateLimitDetection:
 
         assert response.tool_inputs == [{"result": "fallback"}]
 
+    async def test_529_raises_overloaded_error(self, mocker, mock_anthropic_client):
+        """Anthropic 529 OverloadedError → LLMOverloadedError (not generic LLMError)."""
+        client, mock_sdk = mock_anthropic_client
+        mock_sdk.messages.create.side_effect = anthropic.APIStatusError(
+            message="overloaded",
+            response=mocker.MagicMock(status_code=529, headers={}),
+            body={},
+        )
+
+        with pytest.raises(LLMOverloadedError):
+            await client._generate_single(
+                model="claude-sonnet-4-6",
+                system=_make_system(),
+                messages=_make_messages(),
+                tools=[_make_tool()],
+            )
+
+    async def test_rate_limit_not_retried_by_tenacity(self, mocker, mock_anthropic_client):
+        """Rate limit errors should NOT be retried by tenacity (fail fast)."""
+        client, mock_sdk = mock_anthropic_client
+        mock_sdk.messages.create.side_effect = anthropic.RateLimitError(
+            message="rate limit exceeded",
+            response=mocker.MagicMock(status_code=429, headers={}),
+            body={},
+        )
+
+        with pytest.raises(LLMRateLimitError):
+            await client._generate_single(
+                model="claude-sonnet-4-6",
+                system=_make_system(),
+                messages=_make_messages(),
+                tools=[_make_tool()],
+            )
+        # Rate limit should NOT be retried — only 1 call to the API
+        assert mock_sdk.messages.create.call_count == 1
+
 
 # ---------------------------------------------------------------------------
-# Tests: _is_rate_limit_error helper for Gemini
+# Tests: _is_rate_limit_error / _is_overloaded_error helpers for Gemini
 # ---------------------------------------------------------------------------
 
 class TestIsRateLimitError:
@@ -288,6 +463,30 @@ class TestIsRateLimitError:
 
     def test_connection_error_returns_false(self):
         assert not _is_rate_limit_error(ConnectionError("connection refused"))
+
+    def test_503_not_classified_as_rate_limit(self):
+        """503 errors should NOT be classified as rate limit."""
+        assert not _is_rate_limit_error(Exception("503 Service Unavailable"))
+
+
+class TestIsOverloadedError:
+
+    def test_503_in_message(self):
+        assert _is_overloaded_error(Exception("503 Service Unavailable"))
+
+    def test_service_unavailable_in_message(self):
+        assert _is_overloaded_error(Exception("service unavailable"))
+
+    def test_overloaded_in_message(self):
+        assert _is_overloaded_error(Exception("model is overloaded"))
+
+    def test_rate_limit_not_classified_as_overloaded(self):
+        """429 / quota errors should NOT be classified as overloaded."""
+        assert not _is_overloaded_error(Exception("HTTP 429 too many requests"))
+        assert not _is_overloaded_error(Exception("RESOURCE_EXHAUSTED: quota exceeded"))
+
+    def test_unrelated_error_returns_false(self):
+        assert not _is_overloaded_error(Exception("invalid JSON in response"))
 
 
 # ---------------------------------------------------------------------------

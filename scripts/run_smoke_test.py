@@ -83,6 +83,10 @@ from src.schema_linking.schema_linker import link_schema, LinkedSchemas
 from src.generation.reasoning_generator import ReasoningGenerator
 from src.generation.standard_generator import StandardAndComplexGenerator
 from src.generation.icl_generator import ICLGenerator
+from src.generation.cot_review_generator import CotReviewGenerator
+from src.generation.decomposition_generator import DecompositionGenerator
+from src.generation.review_generator import ReviewGenerator
+from src.generation.semantic_generator import SemanticGenerator
 from src.fixing.query_fixer import QueryFixer, _categorize_error
 from src.selection.adaptive_selector import AdaptiveSelector
 
@@ -126,11 +130,16 @@ _TIMEOUT_SCHEMA_LINKING = 1800
 _TIMEOUT_GEN_REASONING = settings.generator_timeout_s
 _TIMEOUT_GEN_STANDARD = settings.generator_timeout_s
 _TIMEOUT_GEN_ICL = settings.generator_timeout_s
+_TIMEOUT_GEN_COT_REVIEW = settings.generator_timeout_s
+_TIMEOUT_GEN_DECOMPOSITION = settings.generator_timeout_s
+_TIMEOUT_GEN_REVIEW = settings.generator_timeout_s
+_TIMEOUT_GEN_SEMANTIC = settings.generator_timeout_s
 _TIMEOUT_FIXING = 600
 _TIMEOUT_SELECTION = 600
 _TIMEOUT_TOTAL_SAFETY = (
     _TIMEOUT_GROUNDING + _TIMEOUT_SCHEMA_LINKING
     + max(_TIMEOUT_GEN_REASONING, _TIMEOUT_GEN_STANDARD, _TIMEOUT_GEN_ICL)
+    + max(_TIMEOUT_GEN_REVIEW, _TIMEOUT_GEN_SEMANTIC)
     + _TIMEOUT_FIXING + _TIMEOUT_SELECTION + 60
 )
 
@@ -454,7 +463,7 @@ async def _ops_5_6_body(
     linked_schemas: Optional[LinkedSchemas] = None
 
     # Execute gold SQL upfront (cheap local SQLite call; reused for oracle + eval in Phase 2)
-    gold_exec = execute_sql(db_path, gold_sql)
+    gold_exec = execute_sql(db_path, gold_sql, timeout=600.0)
     if not gold_exec.success:
         logger.warning("  [Gold] Gold SQL failed: %s", gold_exec.error)
 
@@ -700,7 +709,7 @@ def _build_verif_plan_entry(spec, db_path: str) -> dict:
         sql_to_run = spec.verification_sql_upper or spec.verification_sql
         if sql_to_run:
             try:
-                vr = execute_sql(db_path, sql_to_run)
+                vr = execute_sql(db_path, sql_to_run, timeout=600.0)
                 if vr.success and vr.rows and isinstance(vr.rows[0][0], (int, float)):
                     upper_bound_value = int(vr.rows[0][0])
             except Exception:
@@ -755,6 +764,8 @@ async def _ops_7_9_body(
         "gen_standard_b1_count": 0,
         "gen_complex_b2_count": 0,
         "gen_icl_count": 0,
+        "gen_cot_review_count": 0,
+        "gen_decomposition_count": 0,
         "error_flag_count": 0,
         "candidates": [],
         "errors": None,
@@ -763,6 +774,8 @@ async def _ops_7_9_body(
         reasoning_gen = ReasoningGenerator()
         standard_gen = StandardAndComplexGenerator()
         icl_gen = ICLGenerator()
+        cot_review_gen = CotReviewGenerator()
+        decomposition_gen = DecompositionGenerator()
 
         gen_results = await asyncio.gather(
             _run_gen_with_timeout(
@@ -786,19 +799,35 @@ async def _ops_7_9_body(
                 ),
                 _TIMEOUT_GEN_ICL, "icl",
             ),
+            _run_gen_with_timeout(
+                cot_review_gen.generate(
+                    question=question, evidence=evidence,
+                    schemas=linked_schemas, grounding=grounding_ctx,
+                ),
+                _TIMEOUT_GEN_COT_REVIEW, "cot_review",
+            ),
+            _run_gen_with_timeout(
+                decomposition_gen.generate(
+                    question=question, evidence=evidence,
+                    schemas=linked_schemas, grounding=grounding_ctx,
+                ),
+                _TIMEOUT_GEN_DECOMPOSITION, "decomposition",
+            ),
             return_exceptions=True,
         )
 
         reasoning_cands = gen_results[0] if not isinstance(gen_results[0], Exception) else []
         standard_cands = gen_results[1] if not isinstance(gen_results[1], Exception) else []
         icl_cands = gen_results[2] if not isinstance(gen_results[2], Exception) else []
+        cot_review_cands = gen_results[3] if not isinstance(gen_results[3], Exception) else []
+        decomposition_cands = gen_results[4] if not isinstance(gen_results[4], Exception) else []
 
         gen_errors = []
-        for name, res in [("reasoning", gen_results[0]), ("standard", gen_results[1]), ("icl", gen_results[2])]:
+        for name, res in [("reasoning", gen_results[0]), ("standard", gen_results[1]), ("icl", gen_results[2]), ("cot_review", gen_results[3]), ("decomposition", gen_results[4])]:
             if isinstance(res, Exception):
                 gen_errors.append(f"{name}: {type(res).__name__}: {res}")
 
-        all_candidates = list(reasoning_cands) + list(standard_cands) + list(icl_cands)
+        all_candidates = list(reasoning_cands) + list(standard_cands) + list(icl_cands) + list(cot_review_cands) + list(decomposition_cands)
 
         op7["gen_reasoning_count"] = len(reasoning_cands)
         op7["gen_standard_b1_count"] = len(
@@ -808,6 +837,8 @@ async def _ops_7_9_body(
             [c for c in standard_cands if c.generator_id.startswith("complex")]
         )
         op7["gen_icl_count"] = len(icl_cands)
+        op7["gen_cot_review_count"] = len(cot_review_cands)
+        op7["gen_decomposition_count"] = len(decomposition_cands)
         op7["total_candidates"] = len(all_candidates)
         op7["error_flag_count"] = sum(1 for c in all_candidates if c.error_flag)
         op7["candidates"] = [
@@ -826,12 +857,14 @@ async def _ops_7_9_body(
                 trace["error_stage"] = "op7"
 
         logger.info(
-            "  [Op7] total=%d (reasoning=%d, B1=%d, B2=%d, icl=%d) error_flags=%d",
+            "  [Op7] total=%d (reasoning=%d, B1=%d, B2=%d, icl=%d, cot_review=%d, decomposition=%d) error_flags=%d",
             op7["total_candidates"],
             op7["gen_reasoning_count"],
             op7["gen_standard_b1_count"],
             op7["gen_complex_b2_count"],
             op7["gen_icl_count"],
+            op7["gen_cot_review_count"],
+            op7["gen_decomposition_count"],
             op7["error_flag_count"],
         )
 
@@ -841,7 +874,7 @@ async def _ops_7_9_body(
             pre_fix_correct = 0
             for cand in all_candidates:
                 if not cand.error_flag and cand.sql:
-                    cand_exec = execute_sql(db_path, cand.sql)
+                    cand_exec = execute_sql(db_path, cand.sql, timeout=600.0)
                     if cand_exec.success and results_match(cand_exec.rows, gold_exec.rows):
                         pre_fix_correct += 1
             trace["oracle_pre_fix"] = pre_fix_correct > 0
@@ -858,6 +891,98 @@ async def _ops_7_9_body(
     finally:
         op7["duration_s"] = round(time.monotonic() - t0, 3)
         trace["op7"] = op7
+
+    # ===================================================================
+    # Op 7.5: Review Generation (E) + Semantic Review (F) — parallel
+    # ===================================================================
+    t0 = time.monotonic()
+    op7_5: dict = {
+        "duration_s": 0.0,
+        "review_count": 0,
+        "semantic_count": 0,
+        "candidates": [],
+        "errors": None,
+    }
+    e_disabled = "E" in settings.disabled_generators_set
+    f_disabled = "F" in settings.disabled_generators_set
+    try:
+        if all_candidates and not (e_disabled and f_disabled):
+            tasks = []
+            task_names: list[str] = []
+            if not e_disabled:
+                review_gen = ReviewGenerator()
+                tasks.append(_run_gen_with_timeout(
+                    review_gen.generate(
+                        candidates=all_candidates,
+                        question=question, evidence=evidence,
+                        schemas=linked_schemas, db_path=db_path,
+                    ),
+                    _TIMEOUT_GEN_REVIEW, "review",
+                ))
+                task_names.append("review")
+            if not f_disabled:
+                semantic_gen = SemanticGenerator()
+                tasks.append(_run_gen_with_timeout(
+                    semantic_gen.generate(
+                        candidates=all_candidates,
+                        question=question, evidence=evidence,
+                        schemas=linked_schemas, db_path=db_path,
+                    ),
+                    _TIMEOUT_GEN_SEMANTIC, "semantic",
+                ))
+                task_names.append("semantic")
+
+            gen75_raw = await asyncio.gather(*tasks, return_exceptions=True)
+
+            review_cands: list = []
+            semantic_cands: list = []
+            gen75_errors = []
+            for i, name in enumerate(task_names):
+                res = gen75_raw[i]
+                if isinstance(res, Exception):
+                    gen75_errors.append(f"{name}: {type(res).__name__}: {res}")
+                elif name == "review":
+                    review_cands = res
+                else:
+                    semantic_cands = res
+
+            all_candidates.extend(review_cands)
+            all_candidates.extend(semantic_cands)
+
+            op7_5["review_count"] = len(review_cands)
+            op7_5["semantic_count"] = len(semantic_cands)
+            op7_5["candidates"] = [
+                {
+                    "generator_id": c.generator_id,
+                    "schema_used": c.schema_used,
+                    "schema_format": c.schema_format,
+                    "sql": c.sql[:500] if c.sql else "",
+                    "error_flag": c.error_flag,
+                }
+                for c in list(review_cands) + list(semantic_cands)
+            ]
+            if gen75_errors:
+                op7_5["errors"] = "; ".join(gen75_errors)
+                if not trace["error_stage"]:
+                    trace["error_stage"] = "op7_5"
+
+            logger.info(
+                "  [Op7.5] review=%d, semantic=%d (total now %d)",
+                len(review_cands), len(semantic_cands), len(all_candidates),
+            )
+        elif e_disabled or f_disabled:
+            disabled = [g for g in ["E", "F"] if g in settings.disabled_generators_set]
+            logger.info("  [Op7.5] Skipped (generators %s disabled)", ", ".join(disabled))
+
+    except Exception as exc:
+        op7_5["errors"] = f"{type(exc).__name__}: {exc}"
+        if not trace["error_stage"]:
+            trace["error_stage"] = "op7_5"
+        logger.error("  [Op7.5] FAILED: %s", exc)
+        logger.debug(traceback.format_exc())
+    finally:
+        op7_5["duration_s"] = round(time.monotonic() - t0, 3)
+        trace["op7_5"] = op7_5
 
     # ===================================================================
     # Op 8: Query Fixer
@@ -919,7 +1044,7 @@ async def _ops_7_9_body(
                         _categorize_error(fc.execution_result.error, fc.execution_result.is_empty)
                         if fc.fix_iterations > 0 else None
                     ),
-                    "confidence": round(fc.confidence_score, 4),
+                    "confidence": None,
                     "execution_success": fc.execution_result.success,
                     "is_empty": fc.execution_result.is_empty,
                     "row_count": (
@@ -981,7 +1106,7 @@ async def _ops_7_9_body(
                     "generator_id": fc.generator_id,
                     "is_oracle_correct": is_oracle_correct,
                     "final_fix_iterations": fc.fix_iterations,
-                    "final_confidence": round(fc.confidence_score, 4),
+                    "final_confidence": None,
                     "broke_early": fc.fix_iterations == 0,
                     "iterations": fc.iteration_trace,
                     "final_exec_success": fc.execution_result.success,
@@ -992,10 +1117,6 @@ async def _ops_7_9_body(
                     ),
                     "final_verif_all_pass": (
                         final_verif.all_pass if final_verif else None
-                    ),
-                    "final_verif_confidence_adjustment": (
-                        round(final_verif.confidence_adjustment, 4)
-                        if final_verif else None
                     ),
                     "final_verif_test_results": (
                         [
@@ -1027,7 +1148,7 @@ async def _ops_7_9_body(
                         iter_oracle = None
                         if sql_full and it_entry.get("exec_success"):
                             try:
-                                iter_exec = execute_sql(db_path, sql_full)
+                                iter_exec = execute_sql(db_path, sql_full, timeout=600.0)
                                 if iter_exec.success:
                                     iter_oracle = results_match(iter_exec.rows, gold_exec.rows)
                             except Exception:
@@ -1198,8 +1319,8 @@ async def _ops_7_9_body(
             op9["error"] = f"timeout after {_TIMEOUT_SELECTION}s"
             if not trace["error_stage"]:
                 trace["error_stage"] = "op9_timeout"
-            logger.error("  [Op9] TIMEOUT — using best-confidence fallback")
-            best = max(fixed_candidates, key=lambda fc: fc.confidence_score)
+            logger.error("  [Op9] TIMEOUT — using fallback (fewest fix iterations)")
+            best = min(fixed_candidates, key=lambda fc: (not fc.execution_result.success, fc.fix_iterations))
             trace["predicted_sql"] = best.final_sql or ""
             trace["selection_method"] = "fallback_timeout"
         except Exception as exc:
@@ -1209,7 +1330,7 @@ async def _ops_7_9_body(
             logger.error("  [Op9] FAILED: %s", exc)
             logger.debug(traceback.format_exc())
             if fixed_candidates:
-                best = max(fixed_candidates, key=lambda fc: fc.confidence_score)
+                best = min(fixed_candidates, key=lambda fc: (not fc.execution_result.success, fc.fix_iterations))
                 trace["predicted_sql"] = best.final_sql or ""
                 trace["selection_method"] = "fallback_exception"
     else:
@@ -1236,7 +1357,7 @@ async def _ops_7_9_body(
 
     if final_sql:
         try:
-            pred_result = execute_sql(db_path, final_sql)
+            pred_result = execute_sql(db_path, final_sql, timeout=600.0)
             eval_info["pred_success"] = pred_result.success
             if pred_result.success:
                 eval_info["pred_row_count"] = len(pred_result.rows)
@@ -1333,6 +1454,8 @@ def compute_component_summary(traces: list[dict]) -> dict:
         "avg_standard_b1_candidates": _safe_avg(op7_traces, "gen_standard_b1_count"),
         "avg_complex_b2_candidates": _safe_avg(op7_traces, "gen_complex_b2_count"),
         "avg_icl_candidates": _safe_avg(op7_traces, "gen_icl_count"),
+        "avg_cot_review_candidates": _safe_avg(op7_traces, "gen_cot_review_count"),
+        "avg_decomposition_candidates": _safe_avg(op7_traces, "gen_decomposition_count"),
         "avg_error_flags": _safe_avg(op7_traces, "error_flag_count"),
         "error_flag_rate": (
             sum(t.get("op7", {}).get("error_flag_count", 0) for t in traces)
@@ -1535,6 +1658,53 @@ def compute_component_summary(traces: list[dict]) -> dict:
         ),
     }
 
+    # ---- Per-generator accuracy ----
+    _GEN_PREFIXES = {
+        "A_reasoning": "reasoning_",
+        "B1_standard": "standard_",
+        "C_icl": "icl_",
+        "D_cot_review": "cot_review_",
+        "E_review": "review_E",
+        "F_semantic": "semantic_F",
+        "G_decomposition": "decomposition_",
+    }
+    per_generator: dict[str, dict] = {}
+    for gen_name, prefix in _GEN_PREFIXES.items():
+        # Oracle accuracy: fraction of questions where at least one candidate
+        # from this generator was oracle-correct (post-fix).
+        oracle_correct_count = 0
+        questions_with_gen = 0
+        for detail in op8_details:
+            cands_from_gen = [
+                c for c in detail.get("candidates", [])
+                if c.get("generator_id", "").startswith(prefix)
+            ]
+            if cands_from_gen:
+                questions_with_gen += 1
+                if any(c.get("is_oracle_correct", False) for c in cands_from_gen):
+                    oracle_correct_count += 1
+
+        # Winner accuracy: of questions where this generator won selection,
+        # how many were correct?
+        winner_correct = sum(
+            1 for t in traces
+            if t.get("winner_generator", "").startswith(prefix)
+            and t.get("correct", False)
+        )
+        winner_total = sum(
+            1 for t in traces
+            if t.get("winner_generator", "").startswith(prefix)
+        )
+
+        per_generator[gen_name] = {
+            "oracle_accuracy": round(oracle_correct_count / questions_with_gen, 3) if questions_with_gen > 0 else 0.0,
+            "oracle_correct_questions": oracle_correct_count,
+            "questions_with_candidates": questions_with_gen,
+            "winner_count": winner_total,
+            "winner_correct_count": winner_correct,
+            "winner_accuracy": round(winner_correct / winner_total, 3) if winner_total > 0 else 0.0,
+        }
+
     return {
         "n_total": n,
         "n_correct": n_correct,
@@ -1548,6 +1718,7 @@ def compute_component_summary(traces: list[dict]) -> dict:
         "op8_verification": op8_verif_summary,
         "op9": op9_summary,
         "oracle": oracle_summary,
+        "per_generator": per_generator,
         "total_latency_s": sum(t.get("latency_s", 0) for t in traces),
         "avg_latency_s": _safe_avg(traces, "latency_s"),
         "total_cost_estimate": 0.0,  # Phase 1: cost tracking not implemented

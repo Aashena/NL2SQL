@@ -275,7 +275,7 @@ async def test_haiku_model_used():
     # Verify that generate() was called with model=settings.model_fast
     mock_client.generate.assert_called_once()
     call_kwargs = mock_client.generate.call_args.kwargs
-    assert call_kwargs["model"] == settings.model_fast
+    assert call_kwargs["model"] == settings.model_fast_list
 
 
 @pytest.mark.asyncio

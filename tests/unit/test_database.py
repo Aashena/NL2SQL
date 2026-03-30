@@ -97,6 +97,22 @@ def test_timeout_kills_hanging_query(students_db, tmp_path):
 # Test 6 — cartesian product protection
 # ---------------------------------------------------------------------------
 
+def test_column_names_populated(students_db):
+    """Column names should be captured from cursor.description."""
+    result = execute_sql(students_db, "SELECT id, gpa FROM students")
+
+    assert result.success is True
+    assert result.column_names == ["id", "gpa"]
+
+
+def test_column_names_empty_on_error(students_db):
+    """Failed queries should have an empty column_names list."""
+    result = execute_sql(students_db, "SELECT * FORM students")
+
+    assert result.success is False
+    assert result.column_names == []
+
+
 def test_cartesian_product_protection(tmp_path):
     """
     A query that produces >10,000 rows without a LIMIT clause must be rejected.

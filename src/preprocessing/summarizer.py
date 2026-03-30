@@ -198,7 +198,7 @@ async def summarize_database(
             user_prompt = _build_user_prompt(table_name, batch)
             try:
                 response: LLMResponse = await client.generate(
-                    model=settings.model_fast,
+                    model=settings.model_fast_list,
                     system=system,
                     messages=[{"role": "user", "content": user_prompt}],
                     tools=[_SUMMARIZE_FIELDS_TOOL],
@@ -225,7 +225,7 @@ async def summarize_database(
                         try:
                             single_user_prompt = _build_user_prompt(table_name, [single_col])
                             single_response = await client.generate(
-                                model=settings.model_fast,
+                                model=settings.model_fast_list,
                                 system=system,
                                 messages=[{"role": "user", "content": single_user_prompt}],
                                 tools=[_SUMMARIZE_FIELDS_TOOL],

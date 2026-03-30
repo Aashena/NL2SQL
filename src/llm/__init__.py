@@ -24,10 +24,12 @@ from src.llm.base import (
     LLMClient,
     LLMError,
     LLMMalformedToolError,
+    LLMOverloadedError,
     LLMRateLimitError,
     LLMResponse,
     ThinkingConfig,
     ToolParam,
+    reset_rate_limited_models,
     sanitize_prompt_text,
 )
 from src.config.settings import settings
@@ -63,9 +65,11 @@ __all__ = [
     "LLMResponse",
     "LLMError",
     "LLMMalformedToolError",
+    "LLMOverloadedError",
     "LLMRateLimitError",
     "ToolParam",
     "CacheableText",
     "ThinkingConfig",
+    "reset_rate_limited_models",
     "sanitize_prompt_text",
 ]

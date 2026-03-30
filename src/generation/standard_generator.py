@@ -1,10 +1,8 @@
 """
-Ops 7B: Standard + Complex SQL Generators.
+Op 7B: Standard SQL Generator (B1).
 
 Generator B1 (model_fast, standard prompt): 2 candidates using S1 and S2 Markdown schemas.
-Generator B2 (model_powerful, complex SQL prompt): 2 candidates using S1 and S2 Markdown schemas.
 
-Both generators run all 4 calls concurrently via asyncio.gather().
 SQL comes in response.text (no tool-use).
 """
 from __future__ import annotations
@@ -35,17 +33,9 @@ _B1_SYSTEM_TEMPLATE = (
     "{markdown_schema}"
 )
 
-_B2_SYSTEM_TEMPLATE = (
-    "You are an expert SQL writer specializing in advanced query patterns. For complex questions,\n"
-    "prefer using CTEs, window functions, or subqueries to express logic clearly.\n"
-    "Avoid unnested JOINs when CTEs improve readability and correctness.\n\n"
-    "Database Schema:\n"
-    "{markdown_schema}"
-)
-
-# Alternative templates used when S₁ == S₂ (schema linker found no recall-only fields).
-# Instead of feeding the same schema twice and getting duplicate SQL, these templates
-# steer the model toward a structurally different solution approach.
+# Alternative template used when S₁ == S₂ (schema linker found no recall-only fields).
+# Instead of feeding the same schema twice and getting duplicate SQL, this template
+# steers the model toward a structurally different solution approach.
 _B1_ALT_SYSTEM_TEMPLATE = (
     "You are an expert SQL writer. Given a database schema and a question, write a correct SQL query.\n"
     "Explore an alternative approach: consider a different JOIN order, use a subquery where you\n"
@@ -55,19 +45,9 @@ _B1_ALT_SYSTEM_TEMPLATE = (
     "{markdown_schema}"
 )
 
-_B2_ALT_SYSTEM_TEMPLATE = (
-    "You are an expert SQL writer specializing in advanced query patterns.\n"
-    "Write an alternative SQL solution using a different structural approach: if the obvious\n"
-    "solution uses a JOIN, try a correlated subquery or CTE instead; if it uses GROUP BY,\n"
-    "consider a window function. Also check for edge cases such as NULLs, duplicate rows,\n"
-    "or boundary conditions.\n\n"
-    "Database Schema:\n"
-    "{markdown_schema}"
-)
 
-
-class StandardAndComplexGenerator:
-    """Generators B1 (standard) and B2 (complex SQL) — Markdown schemas, no extended thinking."""
+class StandardGenerator:
+    """Generator B1 (standard) — Markdown schemas, fast model, no extended thinking."""
 
     async def generate(
         self,
@@ -76,21 +56,20 @@ class StandardAndComplexGenerator:
         schemas: "LinkedSchemas",
         grounding: "GroundingContext",
     ) -> list[SQLCandidate]:
-        """Generate 4 candidates concurrently (B1a, B1b, B2a, B2b)."""
+        """Generate 2 candidates concurrently (B1_s1, B1_s2)."""
         user_prompt = build_base_prompt(question, evidence, grounding.matched_cells)
 
         # When the schema linker's recall expansion (S₂) adds no new fields, S₁ and S₂
         # are identical. Feeding the same schema twice with the same prompt produces
-        # duplicate SQL and wastes API calls. Use alternative prompt templates for the
-        # s2 variants instead so the model explores a different structural approach.
+        # duplicate SQL and wastes API calls. Use an alternative prompt template for the
+        # s2 variant instead so the model explores a different structural approach.
         s1_eq_s2 = set(schemas.s1_fields) == set(schemas.s2_fields)
         if s1_eq_s2:
             logger.debug(
-                "S1==S2 detected (%d fields); using alternative prompts for B1_s2 and B2_s2",
+                "S1==S2 detected (%d fields); using alternative prompt for B1_s2",
                 len(schemas.s1_fields),
             )
         b1_s2_template = _B1_ALT_SYSTEM_TEMPLATE if s1_eq_s2 else _B1_SYSTEM_TEMPLATE
-        b2_s2_template = _B2_ALT_SYSTEM_TEMPLATE if s1_eq_s2 else _B2_SYSTEM_TEMPLATE
 
         tasks = [
             # B1: standard prompt, fast model — temperature=0.3 for slight variation while reducing duplicates
@@ -99,7 +78,7 @@ class StandardAndComplexGenerator:
                 schema_used="s1",
                 markdown_schema=schemas.s1_markdown,
                 system_template=_B1_SYSTEM_TEMPLATE,
-                model=settings.model_fast,
+                model=settings.model_fast_list,
                 user_prompt=user_prompt,
                 max_tokens=4096,
                 temperature=0.3,
@@ -109,29 +88,7 @@ class StandardAndComplexGenerator:
                 schema_used="s2",
                 markdown_schema=schemas.s2_markdown,
                 system_template=b1_s2_template,
-                model=settings.model_fast,
-                user_prompt=user_prompt,
-                max_tokens=4096,
-                temperature=0.3,
-            ),
-            # B2: complex SQL prompt, powerful model — 4096 tokens to avoid MAX_TOKENS truncation
-            # temperature=0.3 for slight variation while remaining close to deterministic
-            self._generate_one(
-                candidate_id="complex_B2_s1",
-                schema_used="s1",
-                markdown_schema=schemas.s1_markdown,
-                system_template=_B2_SYSTEM_TEMPLATE,
-                model=settings.model_powerful_list,
-                user_prompt=user_prompt,
-                max_tokens=4096,
-                temperature=0.3,
-            ),
-            self._generate_one(
-                candidate_id="complex_B2_s2",
-                schema_used="s2",
-                markdown_schema=schemas.s2_markdown,
-                system_template=b2_s2_template,
-                model=settings.model_powerful_list,
+                model=settings.model_fast_list,
                 user_prompt=user_prompt,
                 max_tokens=4096,
                 temperature=0.3,
@@ -170,7 +127,7 @@ class StandardAndComplexGenerator:
             )
         except Exception as exc:
             logger.error(
-                "StandardAndComplexGenerator %s failed: %s", candidate_id, exc
+                "StandardGenerator %s failed: %s", candidate_id, exc
             )
             get_tracker().record(FallbackEvent(
                 component="standard_generator",
@@ -196,7 +153,7 @@ class StandardAndComplexGenerator:
         # than to pass broken SQL to the query fixer.
         if "MAX_TOKENS" in str(response.finish_reason):
             logger.warning(
-                "StandardAndComplexGenerator %s: response truncated at MAX_TOKENS "
+                "StandardGenerator %s: response truncated at MAX_TOKENS "
                 "(partial text discarded)",
                 candidate_id,
             )
@@ -217,7 +174,7 @@ class StandardAndComplexGenerator:
 
         if raw_text is None:
             logger.warning(
-                "StandardAndComplexGenerator %s: response.text is None", candidate_id
+                "StandardGenerator %s: response.text is None", candidate_id
             )
             return SQLCandidate(
                 sql="",
@@ -231,7 +188,7 @@ class StandardAndComplexGenerator:
         sql = clean_sql(raw_text)
         if not sql:
             logger.warning(
-                "StandardAndComplexGenerator %s: clean_sql() returned empty string",
+                "StandardGenerator %s: clean_sql() returned empty string",
                 candidate_id,
             )
             return SQLCandidate(
@@ -251,3 +208,7 @@ class StandardAndComplexGenerator:
             reasoning_trace=None,
             error_flag=False,
         )
+
+
+# Backwards-compatible alias (used by older imports)
+StandardAndComplexGenerator = StandardGenerator

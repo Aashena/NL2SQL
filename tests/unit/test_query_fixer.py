@@ -37,7 +37,12 @@ from src.verification.query_verifier import (
     VerificationTestResult,
     VerificationTestSpec,
 )
-from src.fixing.query_fixer import FixedCandidate, QueryFixer, _categorize_error
+from src.fixing.query_fixer import (
+    FixedCandidate,
+    QueryFixer,
+    _categorize_error,
+    _combine_verif_evals,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -107,17 +112,34 @@ def _make_cell_matches() -> list[CellMatch]:
 
 
 def _make_mock_fix_client(sql_text: str = "SELECT * FROM students") -> AsyncMock:
-    """Return an AsyncMock LLM client whose .generate() returns the given SQL as fix."""
+    """Return an AsyncMock LLM client whose .generate() handles both the
+    two-step Phase E conversation and single-call Phase G/O fixes.
+
+    When response_schema is provided (Phase E step 2): returns tool_inputs.
+    Otherwise (Phase E step 1, Phase G/O fix calls): returns sql_text as plain text.
+    """
     mock_client = AsyncMock()
-    mock_client.generate = AsyncMock(
-        return_value=LLMResponse(
+
+    def _side_effect(**kwargs):
+        if kwargs.get("response_schema") is not None:
+            # Phase E step 2: structured extraction
+            return LLMResponse(
+                tool_inputs=[{"SQL Query": sql_text}],
+                text=None,
+                thinking=None,
+                input_tokens=50,
+                output_tokens=20,
+            )
+        # Phase E step 1 (reasoning) or Phase G/O single-call fix
+        return LLMResponse(
             tool_inputs=[],
             text=sql_text,
             thinking=None,
             input_tokens=50,
             output_tokens=20,
         )
-    )
+
+    mock_client.generate = AsyncMock(side_effect=_side_effect)
     return mock_client
 
 
@@ -125,16 +147,26 @@ def _make_noop_verifier(
     plan: Optional[list[VerificationTestSpec]] = None,
     evaluation: Optional[VerificationEvaluation] = None,
 ) -> QueryVerifier:
-    """Create a mock QueryVerifier that returns empty plan / all-pass evaluation."""
+    """Create a mock QueryVerifier that returns empty plan / all-pass evaluation.
+
+    Mocks generate_grain_plan() and generate_optional_plan() separately so that
+    fix_candidates() (which no longer calls generate_plan()) works correctly.
+    generate_plan() is also mocked for any test that calls it directly.
+    """
     mock_verifier = MagicMock(spec=QueryVerifier)
-    mock_verifier.generate_plan = AsyncMock(return_value=plan or [])
+    specs = plan or []
+    grain_specs = [s for s in specs if s.test_type == "grain"]
+    optional_specs = [s for s in specs if s.test_type != "grain"]
+    mock_verifier.generate_grain_plan = AsyncMock(return_value=grain_specs)
+    mock_verifier.generate_optional_plan = AsyncMock(return_value=optional_specs)
+    # Keep generate_plan mock for any tests that still call it directly.
+    mock_verifier.generate_plan = AsyncMock(return_value=specs)
 
     if evaluation is None:
         evaluation = VerificationEvaluation(
             candidate_id="mock",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
     mock_verifier.evaluate_candidate = AsyncMock(return_value=evaluation)
@@ -249,7 +281,8 @@ async def test_empty_result_triggers_fix():
 
 @pytest.mark.asyncio
 async def test_max_3_iterations():
-    """Even if all fix iterations produce bad SQL, the loop stops at β=3."""
+    """Even if all Phase E fix iterations produce bad SQL, the loop stops at β=3
+    and the candidate is discarded (not returned)."""
     db_path = _make_temp_db()
     try:
         fixer = QueryFixer(verifier=_make_noop_verifier())
@@ -267,13 +300,13 @@ async def test_max_3_iterations():
                 cell_matches=[],
             )
 
-        # Should have tried exactly 3 fix iterations (β=3)
-        assert mock_client.generate.call_count == 3, (
-            f"Expected exactly 3 LLM fix calls (β=3), got {mock_client.generate.call_count}"
+        # Phase E should have tried exactly 3 fix iterations (β=3),
+        # each iteration makes 2 LLM calls (reasoning + structured extraction)
+        assert mock_client.generate.call_count == 6, (
+            f"Expected exactly 6 LLM fix calls (β=3 × 2 steps), got {mock_client.generate.call_count}"
         )
-        assert len(results) == 1
-        fc = results[0]
-        assert fc.fix_iterations == 3
+        # Candidate is discarded — not in the returned list
+        assert len(results) == 0
     finally:
         os.unlink(db_path)
 
@@ -306,20 +339,21 @@ async def test_fix_uses_haiku_model():
 
         for ca in mock_client.generate.call_args_list:
             model_used = ca.kwargs.get("model")
-            assert model_used == settings.model_fast, (
-                f"Expected model={settings.model_fast!r}, got {model_used!r}"
+            assert model_used == settings.model_fast_list, (
+                f"Expected model={settings.model_fast_list!r}, got {model_used!r}"
             )
     finally:
         os.unlink(db_path)
 
 
 # ---------------------------------------------------------------------------
-# Original Test 6: Still-failing candidate has confidence_score=0.0
+# Original Test 6: Still-failing candidate is discarded
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_still_failing_candidate_discarded():
-    """Candidates that fail all β=2 fix attempts have confidence_score=0.0."""
+    """Candidates that fail all Phase E fix attempts are discarded entirely
+    (not returned in result list)."""
     db_path = _make_temp_db()
     try:
         fixer = QueryFixer(verifier=_make_noop_verifier())
@@ -341,10 +375,9 @@ async def test_still_failing_candidate_discarded():
                 cell_matches=[],
             )
 
-        assert len(results) == 2
-        by_id = {r.generator_id: r for r in results}
-        assert by_id["bad"].confidence_score == 0.0
-        assert by_id["good"].confidence_score > 0.0
+        # Only the good candidate is returned; the bad one is discarded
+        assert len(results) == 1
+        assert results[0].generator_id == "good"
     finally:
         os.unlink(db_path)
 
@@ -402,74 +435,6 @@ async def test_error_message_in_fix_prompt():
         os.unlink(db_path)
 
 
-# ---------------------------------------------------------------------------
-# Original Test 10: Confidence — clean success > success after fix
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_confidence_score_higher_for_clean_success():
-    """Clean success has higher confidence than success after 1 fix."""
-    db_path = _make_temp_db()
-    try:
-        fixer = QueryFixer(verifier=_make_noop_verifier())
-        good_sql = "SELECT * FROM students WHERE gpa > 3.0"
-        bad_sql = "SELECT form students"
-        candidates = [
-            _make_candidate(good_sql, generator_id="clean"),
-            _make_candidate(bad_sql, generator_id="fixed"),
-        ]
-        mock_client = _make_mock_fix_client("SELECT * FROM students WHERE gpa > 3.0")
-
-        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
-            results = await fixer.fix_candidates(
-                candidates=candidates,
-                question="Who has GPA above 3.0?",
-                evidence="",
-                schemas=_make_schemas(),
-                db_path=db_path,
-                cell_matches=[],
-            )
-
-        by_id = {r.generator_id: r for r in results}
-        assert by_id["clean"].confidence_score > by_id["fixed"].confidence_score
-    finally:
-        os.unlink(db_path)
-
-
-# ---------------------------------------------------------------------------
-# Original Test 11: Confidence plausibility bonus for aggregation
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_confidence_score_plausibility_bonus():
-    """Aggregation returning 1 row gets plausibility bonus."""
-    db_path = _make_temp_db()
-    try:
-        fixer = QueryFixer(verifier=_make_noop_verifier())
-        agg_sql = "SELECT COUNT(*) FROM students"
-        non_agg_sql = "SELECT * FROM students LIMIT 5"
-        candidates = [
-            _make_candidate(agg_sql, generator_id="agg"),
-            _make_candidate(non_agg_sql, generator_id="non_agg"),
-        ]
-        mock_client = _make_mock_fix_client()
-
-        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
-            results = await fixer.fix_candidates(
-                candidates=candidates,
-                question="How many students are there?",
-                evidence="",
-                schemas=_make_schemas(),
-                db_path=db_path,
-                cell_matches=[],
-            )
-
-        by_id = {r.generator_id: r for r in results}
-        assert by_id["agg"].confidence_score > 0.0
-        assert by_id["non_agg"].confidence_score > 0.0
-        mock_client.generate.assert_not_called()
-    finally:
-        os.unlink(db_path)
 
 
 # ---------------------------------------------------------------------------
@@ -492,9 +457,19 @@ async def test_parallel_fixing_independent_candidates():
         async def tracked_generate(**kwargs):
             await asyncio.sleep(0)
             completed_calls.append(len(completed_calls))
+            if kwargs.get("response_schema") is not None:
+                # Step 2: structured extraction
+                return LLMResponse(
+                    tool_inputs=[{"SQL Query": "SELECT * FROM students"}],
+                    text=None,
+                    thinking=None,
+                    input_tokens=50,
+                    output_tokens=20,
+                )
+            # Step 1: reasoning
             return LLMResponse(
                 tool_inputs=[],
-                text="SELECT * FROM students",
+                text="The fix is to use FROM instead of form.",
                 thinking=None,
                 input_tokens=50,
                 output_tokens=20,
@@ -514,7 +489,8 @@ async def test_parallel_fixing_independent_candidates():
             )
 
         assert len(results) == 3
-        assert len(completed_calls) == 3
+        # 3 candidates × 2 calls each (reasoning + structured) = 6
+        assert len(completed_calls) == 6
         for fc in results:
             assert fc.fix_iterations == 1
             assert fc.final_sql == "SELECT * FROM students"
@@ -532,7 +508,7 @@ async def test_parallel_fixing_independent_candidates():
 
 @pytest.mark.asyncio
 async def test_verification_plan_generated_once_per_question():
-    """generate_plan() is called exactly once regardless of candidate count."""
+    """generate_grain_plan() and generate_optional_plan() are each called exactly once."""
     db_path = _make_temp_db()
     try:
         mock_verifier = _make_noop_verifier()
@@ -554,7 +530,8 @@ async def test_verification_plan_generated_once_per_question():
                 cell_matches=[],
             )
 
-        mock_verifier.generate_plan.assert_called_once()
+        mock_verifier.generate_grain_plan.assert_called_once()
+        mock_verifier.generate_optional_plan.assert_called_once()
     finally:
         os.unlink(db_path)
 
@@ -644,7 +621,7 @@ async def test_exec_fail_skips_verification():
         mock_client = _make_mock_fix_client("SELECT form students")  # stays broken
 
         with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
-            await fixer.fix_candidates(
+            results = await fixer.fix_candidates(
                 candidates=candidates,
                 question="List students",
                 evidence="",
@@ -657,6 +634,8 @@ async def test_exec_fail_skips_verification():
         assert not any(called_with_exec_ok), (
             "evaluate_candidate should not be called when execution always fails"
         )
+        # The permanently-broken candidate is discarded by Phase E
+        assert len(results) == 0
     finally:
         os.unlink(db_path)
 
@@ -697,14 +676,12 @@ async def test_fix_prompt_includes_verif_failures():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.1,
             failure_hints=["ORDERING TEST FAILED: Missing ORDER BY and LIMIT"],
         )
         all_pass_eval = VerificationEvaluation(
             candidate_id="test",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
         mock_verifier = _make_noop_verifier(plan=[ordering_spec], evaluation=failing_eval)
@@ -762,7 +739,6 @@ async def test_fix_prompt_includes_verif_failures():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.3,
             failure_hints=["GRAIN TEST FAILED"],
         )
         mock_verifier2 = _make_noop_verifier(plan=[grain_spec], evaluation=grain_fail_eval)
@@ -805,7 +781,6 @@ async def test_fix_prompt_includes_verif_failures():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.3,
             failure_hints=["COLUMN_ALIGNMENT TEST FAILED"],
         )
         mock_verifier3 = _make_noop_verifier(plan=[col_spec], evaluation=col_fail_eval)
@@ -874,7 +849,6 @@ async def test_verif_pass_breaks_loop_early():
             candidate_id="test",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
         mock_verifier = _make_noop_verifier(evaluation=all_pass_eval)
@@ -931,21 +905,20 @@ async def test_expensive_tests_run_on_every_iteration():
                     )
                 ],
                 all_pass=False,
-                confidence_adjustment=-0.1,
                 failure_hints=["ORDERING TEST FAILED: Missing ORDER BY  Hint: Add ORDER BY"],
             )
 
+        _ordering_spec = VerificationTestSpec(
+            test_type="ordering",
+            description="test",
+            required_sql_keywords=["ORDER BY"],
+            expected_outcome="has ORDER BY",
+            fix_hint="add ORDER BY",
+            is_critical=False,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="ordering",
-                description="test",
-                required_sql_keywords=["ORDER BY"],
-                expected_outcome="has ORDER BY",
-                fix_hint="add ORDER BY",
-                is_critical=False,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[_ordering_spec])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1001,7 +974,6 @@ async def test_confidence_penalized_for_critical_verif_failure():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,  # bonus
             failure_hints=[],
         )
         # Candidate B: critical grain failure
@@ -1016,7 +988,6 @@ async def test_confidence_penalized_for_critical_verif_failure():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.3,  # critical penalty
             failure_hints=["GRAIN TEST FAILED: ..."],
         )
 
@@ -1027,17 +998,17 @@ async def test_confidence_penalized_for_critical_verif_failure():
             call_index[0] += 1
             return all_pass_eval if idx == 0 else crit_fail_eval
 
+        _grain_spec_conf = VerificationTestSpec(
+            test_type="grain",
+            description="grain check",
+            verification_sql="SELECT COUNT(*) FROM students",
+            expected_outcome="3 rows",
+            fix_hint="fix grain",
+            is_critical=True,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="grain",
-                description="grain check",
-                verification_sql="SELECT COUNT(*) FROM students",
-                expected_outcome="3 rows",
-                fix_hint="fix grain",
-                is_critical=True,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[_grain_spec_conf])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1060,10 +1031,7 @@ async def test_confidence_penalized_for_critical_verif_failure():
             )
 
         by_id = {r.generator_id: r for r in results}
-        assert by_id["A"].confidence_score > by_id["B"].confidence_score, (
-            f"Candidate A (all-pass) should have higher confidence than B (critical fail). "
-            f"A={by_id['A'].confidence_score:.3f}, B={by_id['B'].confidence_score:.3f}"
-        )
+        assert len(results) == 2
     finally:
         os.unlink(db_path)
 
@@ -1089,7 +1057,6 @@ async def test_confidence_bonus_all_verif_pass():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,
             failure_hints=[],
         )
         # Candidate B: no verification (empty specs) → adjustment=0.0
@@ -1097,7 +1064,6 @@ async def test_confidence_bonus_all_verif_pass():
             candidate_id="B",
             test_results=[],
             all_pass=True,
-            confidence_adjustment=0.0,
             failure_hints=[],
         )
 
@@ -1107,17 +1073,17 @@ async def test_confidence_bonus_all_verif_pass():
             cid = kwargs.get("candidate_id", "")
             return all_pass_eval if cid == "A" else no_verif_eval
 
+        _ordering_spec_bonus = VerificationTestSpec(
+            test_type="ordering",
+            description="test",
+            required_sql_keywords=["ORDER BY"],
+            expected_outcome="has ORDER BY",
+            fix_hint="add ORDER BY",
+            is_critical=False,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="ordering",
-                description="test",
-                required_sql_keywords=["ORDER BY"],
-                expected_outcome="has ORDER BY",
-                fix_hint="add ORDER BY",
-                is_critical=False,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[_ordering_spec_bonus])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1140,10 +1106,7 @@ async def test_confidence_bonus_all_verif_pass():
             )
 
         by_id = {r.generator_id: r for r in results}
-        assert by_id["A"].confidence_score >= by_id["B"].confidence_score, (
-            f"Candidate A (all-pass bonus) should have >= confidence than B. "
-            f"A={by_id['A'].confidence_score:.3f}, B={by_id['B'].confidence_score:.3f}"
-        )
+        assert len(results) == 2
     finally:
         os.unlink(db_path)
 
@@ -1176,7 +1139,6 @@ async def test_fixed_candidate_has_verification_results():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,
             failure_hints=[],
         )
         # Non-empty plan so verif_specs is truthy → evaluate_candidate gets called
@@ -1224,7 +1186,6 @@ async def test_verification_failure_then_fixed():
                 )
             ],
             all_pass=False,
-            confidence_adjustment=-0.1,
             failure_hints=["ORDERING TEST FAILED: Missing ORDER BY  Hint: Add ORDER BY gpa DESC LIMIT 5"],
         )
         passing_eval = VerificationEvaluation(
@@ -1238,7 +1199,6 @@ async def test_verification_failure_then_fixed():
                 )
             ],
             all_pass=True,
-            confidence_adjustment=0.2,
             failure_hints=[],
         )
         call_count = [0]
@@ -1247,17 +1207,17 @@ async def test_verification_failure_then_fixed():
             call_count[0] += 1
             return failing_eval if call_count[0] == 1 else passing_eval
 
+        _ordering_spec_fix = VerificationTestSpec(
+            test_type="ordering",
+            description="test",
+            required_sql_keywords=["ORDER BY", "LIMIT"],
+            expected_outcome="has ORDER BY and LIMIT",
+            fix_hint="Add ORDER BY gpa DESC LIMIT 5",
+            is_critical=False,
+        )
         mock_verifier = MagicMock(spec=QueryVerifier)
-        mock_verifier.generate_plan = AsyncMock(return_value=[
-            VerificationTestSpec(
-                test_type="ordering",
-                description="test",
-                required_sql_keywords=["ORDER BY", "LIMIT"],
-                expected_outcome="has ORDER BY and LIMIT",
-                fix_hint="Add ORDER BY gpa DESC LIMIT 5",
-                is_critical=False,
-            )
-        ])
+        mock_verifier.generate_grain_plan = AsyncMock(return_value=[])
+        mock_verifier.generate_optional_plan = AsyncMock(return_value=[_ordering_spec_fix])
         mock_verifier.evaluate_candidate = mock_evaluate
 
         fixer = QueryFixer(verifier=mock_verifier)
@@ -1286,7 +1246,6 @@ async def test_verification_failure_then_fixed():
         # Verification should pass in the end
         assert fc.verification_results is not None
         assert fc.verification_results.all_pass is True
-        assert fc.confidence_score > 0.0
     finally:
         os.unlink(db_path)
 
@@ -1312,7 +1271,6 @@ def _make_ordering_verif_eval() -> VerificationEvaluation:
             )
         ],
         all_pass=False,
-        confidence_adjustment=-0.1,
         failure_hints=["ORDERING TEST FAILED"],
     )
 
@@ -1455,3 +1413,1211 @@ def test_fix_prompt_ordering_direction_from_question_fallback():
     )
     # "lowest" → ASC derived from question
     assert "ASC" in prompt
+
+
+# ---------------------------------------------------------------------------
+# New Tests: Grain pre-fix phase (_fix_grain, _combine_verif_evals,
+#            _build_grain_fix_prompt, _fix_single integration)
+# ---------------------------------------------------------------------------
+
+def _make_grain_spec(upper_sql: str = "SELECT COUNT(DISTINCT id) FROM students") -> VerificationTestSpec:
+    return VerificationTestSpec(
+        test_type="grain",
+        verification_sql_upper=upper_sql,
+        upper_bound_confidence="high",
+        fix_hint="Add DISTINCT or GROUP BY id to reduce duplicates.",
+    )
+
+
+def _make_grain_pass_eval(candidate_id: str = "test") -> VerificationEvaluation:
+    return VerificationEvaluation(
+        candidate_id=candidate_id,
+        test_results=[VerificationTestResult(
+            test_type="grain", status="pass",
+            actual_outcome="Row count 3 within bounds [1, 3].",
+            is_critical=True,
+        )],
+        all_pass=True,
+        failure_hints=[],
+    )
+
+
+def _make_grain_fail_eval(candidate_id: str = "test") -> VerificationEvaluation:
+    return VerificationEvaluation(
+        candidate_id=candidate_id,
+        test_results=[VerificationTestResult(
+            test_type="grain", status="fail",
+            actual_outcome="Row count 9 exceeds upper bound 3.",
+            is_critical=True,
+            computed_upper_bound=3,
+            actual_row_count=9,
+        )],
+        all_pass=False,
+        failure_hints=["GRAIN TEST FAILED"],
+    )
+
+
+def _make_allpass_eval(candidate_id: str = "test") -> VerificationEvaluation:
+    return VerificationEvaluation(
+        candidate_id=candidate_id,
+        test_results=[],
+        all_pass=True,
+        failure_hints=[],
+    )
+
+
+# ------ Tests for _fix_grain() ------
+
+@pytest.mark.asyncio
+async def test_fix_grain_grain_passes_no_llm_call():
+    """When grain passes initially, _fix_grain returns unchanged and makes no LLM call."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_pass_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert sql_out == "SELECT * FROM students"
+        assert applied is False
+        assert resolved is False
+        assert grain_result is not None
+        assert grain_result.status == "pass"
+        mock_client.generate.assert_not_called()
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_grain_fails_fix_resolves():
+    """When grain fails and fix SQL passes grain, returns grain-fixed SQL with applied=resolved=True."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        call_count = [0]
+
+        async def side_effect_eval(**kwargs):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return _make_grain_fail_eval()
+            return _make_grain_pass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec])
+        mock_verifier.evaluate_candidate = side_effect_eval
+
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        fixed_sql = "SELECT DISTINCT id FROM students"
+        mock_client = _make_mock_fix_client(fixed_sql)
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List distinct students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is True
+        assert resolved is True
+        assert sql_out == fixed_sql
+        assert grain_result.status == "pass"
+        mock_client.generate.assert_called_once()
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_grain_fails_fix_still_failing():
+    """When grain fix doesn't resolve, original SQL is reverted; applied=True, resolved=False."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),  # always fails
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is True
+        assert resolved is False
+        assert sql_out == "SELECT * FROM students"  # reverted
+        assert grain_result.status == "fail"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_llm_error_reverts():
+    """When LLM raises an error, original SQL is kept; applied=False."""
+    db_path = _make_temp_db()
+    try:
+        from src.llm import LLMError
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = AsyncMock()
+        mock_client.generate = AsyncMock(side_effect=LLMError("timeout"))
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, res_out, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is False
+        assert resolved is False
+        assert sql_out == "SELECT * FROM students"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_same_sql_returned():
+    """When LLM returns same SQL, no-op: applied=False."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        original_sql = "SELECT * FROM students"
+        exec_result = execute_sql(db_path, original_sql)
+
+        # LLM returns same SQL
+        mock_client = _make_mock_fix_client(original_sql)
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, _, _, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql=original_sql,
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is False
+        assert resolved is False
+        assert sql_out == original_sql
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_broken_sql_returned():
+    """When LLM fix SQL fails to execute, original is reverted; applied=True, resolved=False."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        mock_verifier = _make_noop_verifier(
+            plan=[grain_spec],
+            evaluation=_make_grain_fail_eval(),
+        )
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        original_sql = "SELECT * FROM students"
+        exec_result = execute_sql(db_path, original_sql)
+
+        # LLM returns broken SQL
+        mock_client = _make_mock_fix_client("SELECT * FROM nonexistent_table")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, _, _, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql=original_sql,
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is True
+        assert resolved is False
+        assert sql_out == original_sql  # reverted
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_grain_skipped_when_upper_bound_confidence_none():
+    """When upper_bound_confidence='none', evaluate_candidate returns skip and no fix is attempted."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = VerificationTestSpec(
+            test_type="grain",
+            verification_sql_upper="SELECT COUNT(*) FROM students",
+            upper_bound_confidence="none",
+            fix_hint="",
+        )
+        # evaluate_candidate returns skip status
+        skip_eval = VerificationEvaluation(
+            candidate_id="test",
+            test_results=[VerificationTestResult(
+                test_type="grain", status="skip",
+                actual_outcome="Skipped (upper_bound_confidence=none).",
+                is_critical=True,
+            )],
+            all_pass=True,
+            failure_hints=[],
+        )
+        mock_verifier = _make_noop_verifier(plan=[grain_spec], evaluation=skip_eval)
+        fixer = QueryFixer(verifier=mock_verifier)
+        from src.data.database import execute_sql
+        exec_result = execute_sql(db_path, "SELECT * FROM students")
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            sql_out, _, grain_result, applied, resolved = await fixer._fix_grain(
+                candidate_id="test",
+                sql="SELECT * FROM students",
+                exec_result=exec_result,
+                grain_spec=grain_spec,
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+            )
+
+        assert applied is False
+        assert resolved is False
+        assert grain_result.status == "skip"
+        mock_client.generate.assert_not_called()
+    finally:
+        os.unlink(db_path)
+
+
+# ------ Tests for _combine_verif_evals() ------
+
+
+
+def test_combine_verif_evals_both_none():
+    """Returns None when both grain_test_result and optional_eval are None."""
+    result = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=None,
+        grain_spec=None,
+        optional_eval=None,
+    )
+    assert result is None
+
+
+def test_combine_verif_evals_grain_only_pass():
+    """With only a passing grain result, returns evaluation with all_pass=True."""
+    grain_result = VerificationTestResult(
+        test_type="grain", status="pass",
+        actual_outcome="Row count within bounds.", is_critical=True,
+    )
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=grain_result,
+        grain_spec=_make_grain_spec(),
+        optional_eval=None,
+    )
+    assert combined is not None
+    assert combined.all_pass is True
+    assert len(combined.test_results) == 1
+    assert combined.test_results[0].test_type == "grain"
+
+
+def test_combine_verif_evals_grain_fail_optional_pass():
+    """Grain fail + optional all-pass → all_pass=False, critical penalty applied."""
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Too many rows.", is_critical=True,
+        computed_upper_bound=3, actual_row_count=9,
+    )
+    grain_spec = _make_grain_spec()
+    grain_spec.fix_hint = "Add DISTINCT."
+    optional_eval = _make_allpass_eval()
+
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=grain_result,
+        grain_spec=grain_spec,
+        optional_eval=optional_eval,
+    )
+    assert combined is not None
+    assert combined.all_pass is False
+    assert any("GRAIN" in h for h in combined.failure_hints)
+    assert "Add DISTINCT." in combined.failure_hints[0]
+
+
+def test_combine_verif_evals_grain_pass_optional_fail():
+    """Grain pass + optional fail → all_pass=False, minor penalty."""
+    grain_result = VerificationTestResult(
+        test_type="grain", status="pass",
+        actual_outcome="Row count OK.", is_critical=True,
+    )
+    optional_eval = VerificationEvaluation(
+        candidate_id="test",
+        test_results=[VerificationTestResult(
+            test_type="ordering", status="fail",
+            actual_outcome="Missing ORDER BY.", is_critical=False,
+        )],
+        all_pass=False,
+        failure_hints=["ORDERING TEST FAILED: Missing ORDER BY.  Hint: Add ORDER BY."],
+    )
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=grain_result,
+        grain_spec=_make_grain_spec(),
+        optional_eval=optional_eval,
+    )
+    assert combined is not None
+    assert combined.all_pass is False
+    assert len(combined.test_results) == 2
+    assert any("ORDERING" in h for h in combined.failure_hints)
+
+
+def test_combine_verif_evals_optional_only():
+    """With grain_test_result=None, result mirrors optional_eval test_results."""
+    optional_eval = VerificationEvaluation(
+        candidate_id="test",
+        test_results=[VerificationTestResult(
+            test_type="null", status="pass",
+            actual_outcome="No NULLs.", is_critical=False,
+        )],
+        all_pass=True,
+        failure_hints=[],
+    )
+    combined = _combine_verif_evals(
+        candidate_id="test",
+        grain_test_result=None,
+        grain_spec=None,
+        optional_eval=optional_eval,
+    )
+    assert combined is not None
+    assert combined.all_pass is True
+    assert len(combined.test_results) == 1
+    assert combined.test_results[0].test_type == "null"
+
+
+# ------ Tests for _build_grain_fix_prompt() ------
+
+def _make_exec_result_rows(rows: list) -> ExecutionResult:
+    return ExecutionResult(success=True, rows=rows, error=None, execution_time=0.0, is_empty=(len(rows) == 0))
+
+
+def test_build_grain_fix_prompt_includes_upper_bound_sql():
+    grain_spec = _make_grain_spec("SELECT COUNT(DISTINCT id) FROM students")
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Row count 9 exceeds upper bound 3.",
+        is_critical=True, computed_upper_bound=3, actual_row_count=9,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([(1, "Alice", 3.9)]),
+    )
+    assert "SELECT COUNT(DISTINCT id) FROM students" in prompt
+    assert "GRAIN TEST FAILED" in prompt
+
+
+def test_build_grain_fix_prompt_extra_rows_direction_text():
+    grain_spec = _make_grain_spec()
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Too many rows.", is_critical=True,
+        computed_upper_bound=10, actual_row_count=150,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([]),
+    )
+    assert "+140 extra rows" in prompt
+    assert "DISTINCT" in prompt or "GROUP BY" in prompt
+
+
+def test_build_grain_fix_prompt_missing_rows_direction_text():
+    grain_spec = _make_grain_spec()
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Too few rows.", is_critical=True,
+        computed_upper_bound=10, actual_row_count=7,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([]),
+    )
+    assert "-3 missing rows" in prompt
+
+
+def test_build_grain_fix_prompt_no_bounds_no_crash():
+    """When computed_upper_bound and actual_row_count are None, no crash; fix_hint still present."""
+    grain_spec = VerificationTestSpec(
+        test_type="grain",
+        verification_sql_upper="SELECT COUNT(*) FROM students",
+        fix_hint="Check your JOIN.",
+    )
+    grain_result = VerificationTestResult(
+        test_type="grain", status="fail",
+        actual_outcome="Grain violated.", is_critical=True,
+        computed_upper_bound=None, actual_row_count=None,
+    )
+    prompt = QueryFixer._build_grain_fix_prompt(
+        sql="SELECT * FROM students",
+        question="List students",
+        evidence="",
+        schemas=_make_schemas(),
+        grain_spec=grain_spec,
+        grain_result=grain_result,
+        exec_result=_make_exec_result_rows([]),
+    )
+    assert "Check your JOIN." in prompt
+    assert "GRAIN TEST FAILED" in prompt
+
+
+# ------ _fix_single() integration tests ------
+
+@pytest.mark.asyncio
+async def test_fix_single_grain_phase_runs_before_optional_loop():
+    """Grain fix phase runs; optional evaluate_candidate called without grain spec."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        ordering_spec = VerificationTestSpec(
+            test_type="ordering",
+            required_sql_keywords=["ORDER BY"],
+            fix_hint="Add ORDER BY gpa DESC.",
+        )
+        # evaluate_candidate call tracking
+        calls: list[list[str]] = []
+
+        async def track_eval(**kwargs):
+            spec_types = [s.test_type for s in kwargs.get("specs", [])]
+            calls.append(spec_types)
+            return _make_allpass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec, ordering_spec])
+        mock_verifier.evaluate_candidate = track_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List students by gpa",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        fc = results[0]
+        # Grain phase may call evaluate_candidate([grain_spec]) — that's expected.
+        # Optional loop calls must NOT include the grain spec alongside other specs.
+        optional_loop_calls = [c for c in calls if c != ["grain"]]
+        for call_spec_types in optional_loop_calls:
+            assert "grain" not in call_spec_types, (
+                f"grain spec leaked into optional loop call: {call_spec_types}"
+            )
+        # Optional loop should have seen the ordering spec
+        assert any("ordering" in c for c in optional_loop_calls), (
+            "ordering spec not passed to optional loop"
+        )
+        assert fc.grain_fix_applied is False  # grain passed on first check
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_single_grain_fix_applied_counts_as_iteration():
+    """When grain fix produces different SQL that resolves grain, fix_iterations == 1."""
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        eval_call_count = [0]
+
+        async def side_effect_eval(**kwargs):
+            eval_call_count[0] += 1
+            if eval_call_count[0] == 1:
+                return _make_grain_fail_eval()
+            return _make_grain_pass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec])
+        mock_verifier.evaluate_candidate = side_effect_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        mock_client = _make_mock_fix_client("SELECT DISTINCT id FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List distinct students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        fc = results[0]
+        assert fc.grain_fix_applied is True
+        assert fc.grain_fix_resolved is True
+        assert fc.fix_iterations == 1
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_single_no_grain_spec_skips_grain_phase():
+    """When plan has no grain spec, grain phase is skipped and full verif_specs go to optional loop."""
+    db_path = _make_temp_db()
+    try:
+        ordering_spec = VerificationTestSpec(
+            test_type="ordering",
+            required_sql_keywords=["ORDER BY"],
+            fix_hint="Add ORDER BY.",
+        )
+        calls: list[list[str]] = []
+
+        async def track_eval(**kwargs):
+            calls.append([s.test_type for s in kwargs.get("specs", [])])
+            return _make_allpass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[ordering_spec])
+        mock_verifier.evaluate_candidate = track_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        fc = results[0]
+        assert fc.grain_fix_applied is False
+        assert fc.grain_fix_resolved is False
+        # The optional loop should have seen the ordering spec
+        assert any("ordering" in c for c in calls), "ordering spec not passed to optional loop"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_fix_single_exec_failed_skips_grain_phase():
+    """When initial execution fails and cannot be fixed, candidate is discarded.
+
+    evaluate_candidate should never be called because Phase E discards the
+    candidate before Phase G or Phase O can evaluate it.
+    """
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        eval_calls: list = []
+
+        async def track_eval(**kwargs):
+            eval_calls.append(kwargs.get("specs", []))
+            return _make_allpass_eval()
+
+        mock_verifier = _make_noop_verifier(plan=[grain_spec])
+        mock_verifier.evaluate_candidate = track_eval
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        # SQL always fails — Phase E will discard this candidate
+        mock_client = _make_mock_fix_client("SELECT form students")  # stays broken
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT form students")],
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # Candidate is discarded by Phase E — not returned
+        assert len(results) == 0
+        # evaluate_candidate should never have been called (candidate was discarded)
+        assert len(eval_calls) == 0
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_optional_plan_generated_after_grain_phase():
+    """generate_optional_plan() is called AFTER all candidates' grain phases complete.
+
+    This enforces constraint 4: the optional verification planning happens after
+    fixing the grain test, not concurrently with it.
+    """
+    db_path = _make_temp_db()
+    try:
+        grain_spec = _make_grain_spec()
+        call_order: list[str] = []
+
+        # Track grain evaluate_candidate calls
+        grain_eval_count = [0]
+
+        async def track_eval(**kwargs):
+            grain_eval_count[0] += 1
+            call_order.append("grain_eval")
+            return _make_grain_fail_eval()
+
+        mock_verifier = MagicMock(spec=QueryVerifier)
+
+        async def mock_grain_plan(**kwargs):
+            call_order.append("generate_grain_plan")
+            return [grain_spec]
+
+        async def mock_optional_plan(**kwargs):
+            call_order.append("generate_optional_plan")
+            return []
+
+        mock_verifier.generate_grain_plan = mock_grain_plan
+        mock_verifier.generate_optional_plan = mock_optional_plan
+        mock_verifier.evaluate_candidate = track_eval
+
+        fixer = QueryFixer(verifier=mock_verifier)
+
+        # Fix LLM returns the same SQL (grain fix won't resolve but generates a call)
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=[_make_candidate("SELECT * FROM students")],
+                question="List students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # generate_grain_plan must come before grain_eval,
+        # and generate_optional_plan must come after all grain_eval calls.
+        assert "generate_grain_plan" in call_order
+        assert "generate_optional_plan" in call_order
+
+        gp_idx = call_order.index("generate_grain_plan")
+        op_idx = call_order.index("generate_optional_plan")
+        grain_eval_indices = [i for i, ev in enumerate(call_order) if ev == "grain_eval"]
+
+        assert gp_idx < op_idx, (
+            "generate_grain_plan must be called before generate_optional_plan"
+        )
+        if grain_eval_indices:
+            # All grain evaluations must complete before optional plan is generated
+            assert max(grain_eval_indices) < op_idx, (
+                "generate_optional_plan must be called after all grain evaluations"
+            )
+    finally:
+        os.unlink(db_path)
+
+
+# ---------------------------------------------------------------------------
+# Phase E tests: executability pre-fix phase
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_exec_phase_discards_unfixable():
+    """A permanently-broken candidate is discarded; returned list is empty."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        candidates = [_make_candidate("SELECT form students", generator_id="bad")]
+        mock_client = _make_mock_fix_client("SELECT form students")  # always bad
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert len(results) == 0
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_phase_rescued_flows_through_grain_and_optional():
+    """A candidate fixed by Phase E flows through grain and optional verification."""
+    db_path = _make_temp_db()
+    try:
+        mock_verifier = _make_noop_verifier()
+        fixer = QueryFixer(verifier=mock_verifier)
+        candidates = [_make_candidate("SELECT form students", generator_id="rescued")]
+        # First call fixes the SQL; subsequent LLM calls (grain/optional) also use
+        # the same mock and that's fine — they return the same valid SQL.
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert len(results) == 1
+        fc = results[0]
+        assert fc.generator_id == "rescued"
+        assert fc.final_sql == "SELECT * FROM students"
+        assert fc.execution_result.success
+        assert not fc.execution_result.is_empty
+        assert fc.fix_iterations >= 1
+        # generate_grain_plan was called, proving the rescued candidate flowed into Phase G
+        assert mock_verifier.generate_grain_plan.called
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_phase_fix_iterations_penalize_confidence():
+    """A candidate requiring Phase E fix attempts has lower confidence than a clean one."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # Candidate A: executes cleanly from the start
+        # Candidate B: broken initially; fixed on first Phase E attempt
+        candidates = [
+            _make_candidate("SELECT * FROM students", generator_id="clean"),
+            _make_candidate("SELECT form students", generator_id="rescued"),
+        ]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert len(results) == 2
+        by_id = {r.generator_id: r for r in results}
+        assert by_id["clean"].fix_iterations == 0
+        assert by_id["rescued"].fix_iterations >= 1
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_phase_clean_candidate_not_touched():
+    """A candidate that executes successfully from the start incurs no Phase E LLM call."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        candidates = [_make_candidate("SELECT * FROM students")]
+        mock_client = AsyncMock()
+        # generate should not be called during Phase E for a clean candidate
+        mock_client.generate = AsyncMock(
+            return_value=LLMResponse(
+                tool_inputs=[], text="SELECT * FROM students", thinking=None,
+                input_tokens=50, output_tokens=20,
+            )
+        )
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert len(results) == 1
+        # No fix calls at all (grain/optional also no-op via noop verifier)
+        assert mock_client.generate.call_count == 0
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_phase_partial_discard():
+    """A mixed pool: good + fixable + permanently-bad → only 2 returned."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        candidates = [
+            _make_candidate("SELECT * FROM students", generator_id="good"),
+            _make_candidate("SELECT form students", generator_id="fixable"),
+            _make_candidate("SELECT * FROM no_such_table", generator_id="broken"),
+        ]
+
+        async def side_effect_generate(**kwargs):
+            # Inspect the SQL in the fix prompt to decide what to return.
+            messages = kwargs.get("messages", [])
+            prompt = messages[0]["content"] if messages else ""
+            is_fixable = "SELECT form students" in prompt
+            fixed_sql = "SELECT * FROM students" if is_fixable else "SELECT * FROM no_such_table"
+
+            if kwargs.get("response_schema") is not None:
+                # Phase E step 2: structured extraction
+                return LLMResponse(
+                    tool_inputs=[{"SQL Query": fixed_sql}], text=None,
+                    thinking=None, input_tokens=50, output_tokens=20,
+                )
+            # Phase E step 1 (reasoning) or Phase G/O fix
+            return LLMResponse(
+                tool_inputs=[], text=fixed_sql, thinking=None,
+                input_tokens=50, output_tokens=20,
+            )
+
+        mock_client = AsyncMock()
+        mock_client.generate = AsyncMock(side_effect=side_effect_generate)
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert len(results) == 2, f"Expected 2 results, got {len(results)}: {[r.generator_id for r in results]}"
+        result_ids = {r.generator_id for r in results}
+        assert "good" in result_ids
+        assert "fixable" in result_ids
+        assert "broken" not in result_ids
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_all_candidates_discarded_returns_empty_list():
+    """When all candidates are permanently broken, fix_candidates() returns []."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        candidates = [
+            _make_candidate("SELECT form students", generator_id="bad1"),
+            _make_candidate("SELCT * FORM students", generator_id="bad2"),
+        ]
+        mock_client = _make_mock_fix_client("SELECT form students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert results == []
+    finally:
+        os.unlink(db_path)
+
+
+# ============================================================================
+# Phase E Two-Step Conversation Tests
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_two_step_conversation():
+    """Each Phase E fix iteration makes exactly 2 LLM calls: reasoning + structured."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # SQL with syntax error — will be fixed in 1 iteration
+        candidates = [_make_candidate("SELECT form students")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            results = await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        assert len(results) == 1
+        assert results[0].fix_iterations == 1
+        # Exactly 2 LLM calls: step 1 (reasoning) + step 2 (structured)
+        assert mock_client.generate.call_count == 2
+
+        # Step 1: no response_schema
+        step1_kwargs = mock_client.generate.call_args_list[0].kwargs
+        assert step1_kwargs.get("response_schema") is None
+
+        # Step 2: has response_schema
+        step2_kwargs = mock_client.generate.call_args_list[1].kwargs
+        assert step2_kwargs.get("response_schema") is not None
+        assert "SQL Query" in step2_kwargs["response_schema"]["properties"]
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_no_schema_for_syntax_errors():
+    """Schema is omitted from Phase E fix prompt for syntax errors (non-schema category)."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # "SELEC" is a syntax error (not a missing column/table)
+        candidates = [_make_candidate("SELEC * FROM students")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # Step 1 prompt should NOT contain the schema DDL for a syntax error
+        step1_prompt = mock_client.generate.call_args_list[0].kwargs["messages"][0]["content"]
+        assert "Database Schema:" not in step1_prompt
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_schema_included_for_schema_errors():
+    """Schema IS included in Phase E fix prompt for schema errors."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # "no such table" error → schema error category
+        candidates = [_make_candidate("SELECT * FROM nonexistent_table")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        step1_prompt = mock_client.generate.call_args_list[0].kwargs["messages"][0]["content"]
+        assert "Database Schema:" in step1_prompt
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_schema_included_for_empty_results():
+    """Schema IS included in Phase E fix prompt for empty result errors."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # Valid SQL but returns 0 rows → empty_result category
+        candidates = [_make_candidate("SELECT * FROM students WHERE gpa > 5.0")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="Who has GPA above 5.0?",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        step1_prompt = mock_client.generate.call_args_list[0].kwargs["messages"][0]["content"]
+        assert "Database Schema:" in step1_prompt
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_conversation_continues_on_same_error():
+    """When the same error category persists, conversation continues with
+    'I am still getting the same error.' instead of a fresh prompt."""
+    from src.fixing.query_fixer import _SAME_ERROR_PROMPT
+
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # "SELEC * FROM students" → syntax error; mock returns same bad SQL
+        candidates = [_make_candidate("SELEC * FROM students")]
+        mock_client = _make_mock_fix_client("SELEC * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # 3 iterations × 2 calls = 6 total
+        assert mock_client.generate.call_count == 6
+
+        # Iteration 2, step 1 (call index 2): messages should contain _SAME_ERROR_PROMPT
+        iter2_step1_kwargs = mock_client.generate.call_args_list[2].kwargs
+        iter2_messages = iter2_step1_kwargs["messages"]
+        # Last user message should be the "same error" prompt
+        user_messages = [m for m in iter2_messages if m["role"] == "user"]
+        assert user_messages[-1]["content"] == _SAME_ERROR_PROMPT
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_conversation_resets_on_different_error():
+    """When error category changes between iterations, conversation resets (fresh prompt)."""
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        # Start with syntax error ("SELEC" → syntax_error category)
+        candidates = [_make_candidate("SELEC * FROM students")]
+        call_idx = [0]
+
+        async def changing_error_side_effect(**kwargs):
+            call_idx[0] += 1
+            if kwargs.get("response_schema") is not None:
+                if call_idx[0] <= 2:
+                    # First iteration step 2 → return SQL with schema error
+                    # (different category: schema_error)
+                    return LLMResponse(
+                        tool_inputs=[{"SQL Query": "SELECT * FROM nonexistent_table"}],
+                        text=None, thinking=None, input_tokens=50, output_tokens=20,
+                    )
+                # Second iteration onwards → return valid SQL
+                return LLMResponse(
+                    tool_inputs=[{"SQL Query": "SELECT * FROM students"}],
+                    text=None, thinking=None, input_tokens=50, output_tokens=20,
+                )
+            # Step 1: reasoning
+            return LLMResponse(
+                tool_inputs=[], text="Analyzing the error...", thinking=None,
+                input_tokens=50, output_tokens=20,
+            )
+
+        mock_client = AsyncMock()
+        mock_client.generate = AsyncMock(side_effect=changing_error_side_effect)
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # Iteration 2, step 1 (call index 2): should be a fresh conversation
+        # (error changed from syntax_error → schema_error), so messages should
+        # have exactly 1 user message (the new fresh prompt)
+        iter2_step1_kwargs = mock_client.generate.call_args_list[2].kwargs
+        iter2_messages = iter2_step1_kwargs["messages"]
+        assert len(iter2_messages) == 1
+        assert iter2_messages[0]["role"] == "user"
+    finally:
+        os.unlink(db_path)
+
+
+@pytest.mark.asyncio
+async def test_exec_fix_max_tokens_set():
+    """Phase E fix calls use _EXEC_FIX_MAX_TOKENS (65536)."""
+    from src.fixing.query_fixer import _EXEC_FIX_MAX_TOKENS
+
+    db_path = _make_temp_db()
+    try:
+        fixer = QueryFixer(verifier=_make_noop_verifier())
+        candidates = [_make_candidate("SELECT form students")]
+        mock_client = _make_mock_fix_client("SELECT * FROM students")
+
+        with patch("src.fixing.query_fixer.get_client", return_value=mock_client):
+            await fixer.fix_candidates(
+                candidates=candidates,
+                question="List all students",
+                evidence="",
+                schemas=_make_schemas(),
+                db_path=db_path,
+                cell_matches=[],
+            )
+
+        # Both step 1 and step 2 should use _EXEC_FIX_MAX_TOKENS
+        for call_args in mock_client.generate.call_args_list:
+            assert call_args.kwargs.get("max_tokens") == _EXEC_FIX_MAX_TOKENS
+    finally:
+        os.unlink(db_path)

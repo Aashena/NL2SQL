@@ -3,7 +3,7 @@ Op 7C: ICL (In-Context Learning) Generator.
 
 Uses few-shot examples retrieved by ExampleStore (from GroundingContext) to generate SQL.
 Always uses S2 Markdown schema (recall-oriented).
-Generates 2-3 candidates (C1, C2, C3) concurrently.
+Generates 2 candidates (C1, C2) concurrently.
 
 Prompt caching applied to the examples block.
 """
@@ -36,7 +36,6 @@ _MAX_EXAMPLES_KEPT = 6
 # User prompt instructions for each candidate variant
 _C1_INSTRUCTION = "Write the SQL query for this question."
 _C2_INSTRUCTION = "First, identify which tables and joins are needed. Then write the SQL query."
-_C3_INSTRUCTION = "What is the general SQL pattern for answering this type of question? Then apply it."
 
 
 class ICLGenerator:
@@ -49,26 +48,30 @@ class ICLGenerator:
         schemas: "LinkedSchemas",
         grounding: "GroundingContext",
     ) -> list[SQLCandidate]:
-        """Generate 3 candidates concurrently (C1, C2, C3)."""
-        # Format examples with token guard
-        examples = list(grounding.few_shot_examples)
-        formatted_examples = self._format_examples(examples)
+        """Generate 2 candidates concurrently (C1, C2).
 
-        # Apply token guard: trim to 6 examples if estimated tokens exceed 6000
-        estimated_tokens = len(formatted_examples) // 4
-        if estimated_tokens > _MAX_EXAMPLE_TOKENS:
-            examples = examples[:_MAX_EXAMPLES_KEPT]
-            formatted_examples = self._format_examples(examples)
+        C1 and C2 receive different few-shot examples for diversity:
+        C1 gets even-indexed examples (0, 2, 4, …) and C2 gets odd-indexed (1, 3, 5, …).
+        """
+        all_examples = list(grounding.few_shot_examples)
+        c1_examples = [all_examples[i] for i in range(0, len(all_examples), 2)]
+        c2_examples = [all_examples[i] for i in range(1, len(all_examples), 2)]
+
+        # Format and apply token guard per variant
+        c1_formatted = self._format_examples(c1_examples)
+        if len(c1_formatted) // 4 > _MAX_EXAMPLE_TOKENS:
+            c1_examples = c1_examples[:_MAX_EXAMPLES_KEPT]
+            c1_formatted = self._format_examples(c1_examples)
+
+        c2_formatted = self._format_examples(c2_examples)
+        if len(c2_formatted) // 4 > _MAX_EXAMPLE_TOKENS:
+            c2_examples = c2_examples[:_MAX_EXAMPLES_KEPT]
+            c2_formatted = self._format_examples(c2_examples)
 
         # Build the base user prompt (question + evidence + cell matches)
         base_prompt = build_base_prompt(question, evidence, grounding.matched_cells)
 
-        # Build system prompt blocks
-        # Both blocks are cache=True so they are merged into a single CachedContent object.
-        # This avoids the Gemini API restriction that forbids setting system_instruction
-        # in GenerateContent when cached_content is also present.
-        # The cache key includes the schema (which varies per question), so there is no
-        # cross-question reuse — but C1/C2/C3 within the same question all share the cache.
+        # Build system prompt blocks — one set per variant (different examples)
         instruction_block = CacheableText(
             text=(
                 "You are an expert SQL writer. Given a database schema, examples, and a question, "
@@ -78,32 +81,22 @@ class ICLGenerator:
             ),
             cache=True,
         )
-        # Block 2: few-shot examples (cached — same examples reused across C1/C2/C3)
-        examples_block = CacheableText(
-            text=formatted_examples,
-            cache=True,
-        )
 
-        system_blocks = [instruction_block, examples_block]
+        c1_system = [instruction_block, CacheableText(text=c1_formatted, cache=True)]
+        c2_system = [instruction_block, CacheableText(text=c2_formatted, cache=True)]
 
         tasks = [
             self._generate_one(
                 candidate_id="icl_C1",
-                system_blocks=system_blocks,
+                system_blocks=c1_system,
                 base_prompt=base_prompt,
                 instruction=_C1_INSTRUCTION,
             ),
             self._generate_one(
                 candidate_id="icl_C2",
-                system_blocks=system_blocks,
+                system_blocks=c2_system,
                 base_prompt=base_prompt,
                 instruction=_C2_INSTRUCTION,
-            ),
-            self._generate_one(
-                candidate_id="icl_C3",
-                system_blocks=system_blocks,
-                base_prompt=base_prompt,
-                instruction=_C3_INSTRUCTION,
             ),
         ]
 

@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     #
     # model_fast:      lightweight tasks — field summarization, keyword extraction,
     #                  query fixing, pairwise selection, Generator B1
-    # model_powerful:  complex reasoning — schema linking, Generator B2, Generator C (ICL)
+    # model_powerful:  complex reasoning — schema linking, Generator C (ICL)
     # model_reasoning: extended thinking — Generator A
     model_fast: str = ""
     model_powerful: str = ""
@@ -64,9 +64,24 @@ class Settings(BaseSettings):
     # Logging
     log_level: str = "INFO"
 
+    # Generator control — comma-separated list of generator letters to disable.
+    # Valid values: A, B1, C, D, E, F, G  (e.g. DISABLED_GENERATORS=E,F)
+    disabled_generators: str = Field(default="", alias="DISABLED_GENERATORS")
+    disabled_generators_set: set[str] = Field(default_factory=set)
+
     # Fallback event tracking
     fallback_tracking_enabled: bool = True
     fallback_log_file: Optional[str] = None  # e.g. "logs/fallbacks.jsonl"
+
+    @model_validator(mode="after")
+    def _parse_disabled_generators(self) -> "Settings":
+        """Parse comma-separated DISABLED_GENERATORS into a set."""
+        self.disabled_generators_set = {
+            tok.strip().upper()
+            for tok in self.disabled_generators.split(",")
+            if tok.strip()
+        }
+        return self
 
     @model_validator(mode="after")
     def _apply_model_defaults(self) -> "Settings":

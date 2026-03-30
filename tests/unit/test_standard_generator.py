@@ -1,7 +1,7 @@
 """
 Unit tests for src/generation/standard_generator.py
 
-Tests the Op 7B Standard + Complex SQL Generators with mocked LLM calls.
+Tests the Op 7B Standard SQL Generator (B1) with mocked LLM calls.
 No live API calls are made.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from src.indexing.lsh_index import CellMatch
 from src.grounding.context_grounder import GroundingContext
 from src.schema_linking.schema_linker import LinkedSchemas
 from src.generation.base_generator import SQLCandidate
-from src.generation.standard_generator import StandardAndComplexGenerator
+from src.generation.standard_generator import StandardGenerator
 from src.config.settings import settings
 
 
@@ -103,16 +103,16 @@ def make_mock_client(response: LLMResponse | None = None) -> AsyncMock:
 
 
 # ---------------------------------------------------------------------------
-# Test 1: Returns exactly 4 candidates
+# Test 1: Returns exactly 2 candidates
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_generates_4_candidates_total(schemas, grounding):
-    """Returns exactly 4 SQLCandidate objects total."""
+async def test_generates_2_candidates_total(schemas, grounding):
+    """Returns exactly 2 SQLCandidate objects total (B1_s1 and B1_s2)."""
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         candidates = await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -120,7 +120,7 @@ async def test_generates_4_candidates_total(schemas, grounding):
             grounding=grounding,
         )
 
-    assert len(candidates) == 4, f"Expected 4 candidates, got {len(candidates)}"
+    assert len(candidates) == 2, f"Expected 2 candidates, got {len(candidates)}"
     for c in candidates:
         assert isinstance(c, SQLCandidate)
 
@@ -135,7 +135,7 @@ async def test_b1_uses_fast_model(schemas, grounding):
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         candidates = await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -144,68 +144,29 @@ async def test_b1_uses_fast_model(schemas, grounding):
         )
 
     call_args_list = mock_client.generate.call_args_list
-    assert len(call_args_list) == 4
+    assert len(call_args_list) == 2
 
-    # B1 candidates are the first 2 calls (standard_B1_s1 and standard_B1_s2)
-    b1_candidates = [c for c in candidates if "B1" in c.generator_id]
-    assert len(b1_candidates) == 2, f"Expected 2 B1 candidates, got {len(b1_candidates)}"
-
-    # Find the calls made with the fast model
     fast_model_calls = [
         ca for ca in call_args_list
-        if ca.kwargs.get("model") == settings.model_fast
+        if ca.kwargs.get("model") == settings.model_fast_list
     ]
     assert len(fast_model_calls) == 2, (
-        f"Expected 2 calls with model_fast={settings.model_fast!r}, "
+        f"Expected 2 calls with model_fast_list={settings.model_fast_list!r}, "
         f"got {len(fast_model_calls)}"
     )
 
 
 # ---------------------------------------------------------------------------
-# Test 3: B2 uses powerful model
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_b2_uses_powerful_model(schemas, grounding):
-    """B2 candidates are generated using settings.model_powerful."""
-    mock_client = make_mock_client()
-
-    with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
-        candidates = await gen.generate(
-            question="List all students with GPA above 3.5",
-            evidence="",
-            schemas=schemas,
-            grounding=grounding,
-        )
-
-    call_args_list = mock_client.generate.call_args_list
-
-    b2_candidates = [c for c in candidates if "B2" in c.generator_id]
-    assert len(b2_candidates) == 2, f"Expected 2 B2 candidates, got {len(b2_candidates)}"
-
-    # Find the calls made with the powerful model list
-    powerful_model_calls = [
-        ca for ca in call_args_list
-        if ca.kwargs.get("model") == settings.model_powerful_list
-    ]
-    assert len(powerful_model_calls) == 2, (
-        f"Expected 2 calls with model_powerful_list={settings.model_powerful_list!r}, "
-        f"got {len(powerful_model_calls)}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Test 4: Generator IDs labeled correctly
+# Test 3: Generator IDs labeled correctly
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_generator_ids_labeled(schemas, grounding):
-    """B1 candidates have 'B1' in generator_id, B2 candidates have 'B2'."""
+    """Candidates have the correct generator_id labels."""
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         candidates = await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -214,20 +175,12 @@ async def test_generator_ids_labeled(schemas, grounding):
         )
 
     ids = {c.generator_id for c in candidates}
-    expected_ids = {
-        "standard_B1_s1", "standard_B1_s2",
-        "complex_B2_s1", "complex_B2_s2",
-    }
+    expected_ids = {"standard_B1_s1", "standard_B1_s2"}
     assert ids == expected_ids, f"Expected IDs {expected_ids}, got {ids}"
-
-    b1_ids = [c.generator_id for c in candidates if "B1" in c.generator_id]
-    b2_ids = [c.generator_id for c in candidates if "B2" in c.generator_id]
-    assert len(b1_ids) == 2
-    assert len(b2_ids) == 2
 
 
 # ---------------------------------------------------------------------------
-# Test 5: Markdown schema in system prompt
+# Test 4: Markdown schema in system prompt
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -236,7 +189,7 @@ async def test_markdown_schema_in_system_prompt(schemas, grounding):
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -255,16 +208,16 @@ async def test_markdown_schema_in_system_prompt(schemas, grounding):
 
 
 # ---------------------------------------------------------------------------
-# Test 6: Schema scope varies — S1 and S2 per generator type
+# Test 5: Schema scope varies — S1 and S2
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_schema_scope_varies(schemas, grounding):
-    """One S1 and one S2 candidate per generator type (2 × S1, 2 × S2 total)."""
+    """One S1 and one S2 candidate."""
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         candidates = await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -274,12 +227,12 @@ async def test_schema_scope_varies(schemas, grounding):
 
     s1_candidates = [c for c in candidates if c.schema_used == "s1"]
     s2_candidates = [c for c in candidates if c.schema_used == "s2"]
-    assert len(s1_candidates) == 2, f"Expected 2 S1 candidates, got {len(s1_candidates)}"
-    assert len(s2_candidates) == 2, f"Expected 2 S2 candidates, got {len(s2_candidates)}"
+    assert len(s1_candidates) == 1, f"Expected 1 S1 candidate, got {len(s1_candidates)}"
+    assert len(s2_candidates) == 1, f"Expected 1 S2 candidate, got {len(s2_candidates)}"
 
 
 # ---------------------------------------------------------------------------
-# Test 7: No extended thinking
+# Test 6: No extended thinking
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -288,7 +241,7 @@ async def test_no_extended_thinking(schemas, grounding):
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -304,7 +257,7 @@ async def test_no_extended_thinking(schemas, grounding):
 
 
 # ---------------------------------------------------------------------------
-# Test 8: SQL clean extracted (no markdown code fences)
+# Test 7: SQL clean extracted (no markdown code fences)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -315,7 +268,7 @@ async def test_sql_clean_extracted(schemas, grounding):
     mock_client = make_mock_client(mock_response)
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         candidates = await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -333,42 +286,7 @@ async def test_sql_clean_extracted(schemas, grounding):
 
 
 # ---------------------------------------------------------------------------
-# Test 9: B2 system prompt mentions CTE or window functions
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_b2_system_prompt_mentions_cte(schemas, grounding):
-    """B2's system prompt text contains 'CTE' or 'window'."""
-    mock_client = make_mock_client()
-
-    with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
-        await gen.generate(
-            question="List all students with GPA above 3.5",
-            evidence="",
-            schemas=schemas,
-            grounding=grounding,
-        )
-
-    call_args_list = mock_client.generate.call_args_list
-    # B2 calls should be the last 2 (indices 2 and 3), using model_powerful_list
-    b2_calls = [
-        ca for ca in call_args_list
-        if ca.kwargs.get("model") == settings.model_powerful_list
-    ]
-    assert len(b2_calls) == 2, f"Expected 2 B2 calls, got {len(b2_calls)}"
-
-    for i, ca in enumerate(b2_calls):
-        system_blocks = ca.kwargs.get("system", [])
-        system_text = " ".join(block.text for block in system_blocks).lower()
-        assert "cte" in system_text or "window" in system_text, (
-            f"B2 call {i}: system prompt should mention 'CTE' or 'window'. "
-            f"System text: {system_text[:300]!r}"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Test 10: S1==S2 — alternative prompts used for s2 variants
+# Test 8: S1==S2 — alternative prompt used for s2 variant
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
@@ -394,12 +312,12 @@ def schemas_s1_eq_s2():
 
 
 @pytest.mark.asyncio
-async def test_s1_eq_s2_uses_alternative_prompts(schemas_s1_eq_s2, grounding):
-    """When S1==S2, the s2 variants receive 'alternative' system prompts."""
+async def test_s1_eq_s2_uses_alternative_prompt(schemas_s1_eq_s2, grounding):
+    """When S1==S2, the s2 variant receives the 'alternative' system prompt."""
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         candidates = await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -407,38 +325,37 @@ async def test_s1_eq_s2_uses_alternative_prompts(schemas_s1_eq_s2, grounding):
             grounding=grounding,
         )
 
-    assert len(candidates) == 4
+    assert len(candidates) == 2
 
     call_args_list = mock_client.generate.call_args_list
-    assert len(call_args_list) == 4
+    assert len(call_args_list) == 2
 
-    # Call order: B1_s1, B1_s2, B2_s1, B2_s2
-    for idx in (0, 2):  # s1 calls
-        system_text = " ".join(
-            block.text for block in call_args_list[idx].kwargs["system"]
-        ).lower()
-        assert "alternative" not in system_text, (
-            f"Call {idx} (s1 variant) should NOT use alternative prompt; "
-            f"got: {system_text[:200]!r}"
-        )
+    # Call 0 = B1_s1: should NOT use alternative prompt
+    system_text_s1 = " ".join(
+        block.text for block in call_args_list[0].kwargs["system"]
+    ).lower()
+    assert "alternative" not in system_text_s1, (
+        f"Call 0 (s1 variant) should NOT use alternative prompt; "
+        f"got: {system_text_s1[:200]!r}"
+    )
 
-    for idx in (1, 3):  # s2 calls — must use alternative templates
-        system_text = " ".join(
-            block.text for block in call_args_list[idx].kwargs["system"]
-        ).lower()
-        assert "alternative" in system_text, (
-            f"Call {idx} (s2 variant with S1==S2) should use alternative prompt; "
-            f"got: {system_text[:200]!r}"
-        )
+    # Call 1 = B1_s2 with S1==S2: must use alternative template
+    system_text_s2 = " ".join(
+        block.text for block in call_args_list[1].kwargs["system"]
+    ).lower()
+    assert "alternative" in system_text_s2, (
+        f"Call 1 (s2 variant with S1==S2) should use alternative prompt; "
+        f"got: {system_text_s2[:200]!r}"
+    )
 
 
 @pytest.mark.asyncio
-async def test_s1_neq_s2_uses_standard_prompts(schemas, grounding):
-    """When S1!=S2, the s2 variants receive the standard (non-alternative) prompts."""
+async def test_s1_neq_s2_uses_standard_prompt(schemas, grounding):
+    """When S1!=S2, the s2 variant receives the standard (non-alternative) prompt."""
     mock_client = make_mock_client()
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -448,23 +365,23 @@ async def test_s1_neq_s2_uses_standard_prompts(schemas, grounding):
 
     call_args_list = mock_client.generate.call_args_list
 
-    for idx in (1, 3):  # s2 calls — must NOT use alternative templates
-        system_text = " ".join(
-            block.text for block in call_args_list[idx].kwargs["system"]
-        ).lower()
-        assert "alternative" not in system_text, (
-            f"Call {idx} (s2 variant with S1!=S2) should NOT use alternative prompt; "
-            f"got: {system_text[:200]!r}"
-        )
+    # Call 1 = B1_s2: must NOT use alternative template when S1!=S2
+    system_text = " ".join(
+        block.text for block in call_args_list[1].kwargs["system"]
+    ).lower()
+    assert "alternative" not in system_text, (
+        f"Call 1 (s2 variant with S1!=S2) should NOT use alternative prompt; "
+        f"got: {system_text[:200]!r}"
+    )
 
 
 # ---------------------------------------------------------------------------
-# Test 13: Parallel generation (all 4 calls complete)
+# Test 9: Parallel generation (both calls complete)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_parallel_generation(schemas, grounding):
-    """All 4 generate() calls complete without race conditions (asyncio.gather test)."""
+    """Both generate() calls complete without race conditions (asyncio.gather test)."""
     completed_calls: list[str] = []
 
     base_response = make_mock_response()
@@ -480,7 +397,7 @@ async def test_parallel_generation(schemas, grounding):
     mock_client.generate = tracked_generate
 
     with patch("src.generation.standard_generator.get_client", return_value=mock_client):
-        gen = StandardAndComplexGenerator()
+        gen = StandardGenerator()
         candidates = await gen.generate(
             question="List all students with GPA above 3.5",
             evidence="",
@@ -488,9 +405,9 @@ async def test_parallel_generation(schemas, grounding):
             grounding=grounding,
         )
 
-    assert len(candidates) == 4, f"Expected 4 candidates, got {len(candidates)}"
-    assert len(completed_calls) == 4, (
-        f"Expected 4 completed API calls, got {len(completed_calls)}"
+    assert len(candidates) == 2, f"Expected 2 candidates, got {len(candidates)}"
+    assert len(completed_calls) == 2, (
+        f"Expected 2 completed API calls, got {len(completed_calls)}"
     )
     # All candidates should have no error
     for c in candidates:

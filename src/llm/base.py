@@ -16,6 +16,17 @@ from src.monitoring.fallback_tracker import FallbackEvent, get_tracker
 
 logger = logging.getLogger(__name__)
 
+# Session-level blacklist for rate-limited models.
+# Models added here have returned HTTP 429 (rate limit / quota exhaustion)
+# and are skipped in all future generate() calls for the process lifetime.
+# Thread-safe for asyncio: single event loop, no preemptive context switches.
+_rate_limited_models: set[str] = set()
+
+
+def reset_rate_limited_models() -> None:
+    """Clear the session blacklist. For test isolation only."""
+    _rate_limited_models.clear()
+
 
 @dataclass
 class ToolParam:
@@ -23,6 +34,30 @@ class ToolParam:
     name: str
     description: str
     input_schema: dict[str, Any]  # JSON Schema object
+
+
+def _apply_response_schema(
+    response_schema: Optional[dict[str, Any]],
+    tools: list["ToolParam"],
+    tool_choice_name: Optional[str],
+) -> tuple[list["ToolParam"], Optional[str]]:
+    """Wrap response_schema as a single forced ToolParam when no tools are provided.
+
+    Used by Anthropic and MLX clients, which implement structured output via
+    tool calling.  Gemini has its own native JSON mode and does not call this.
+
+    Returns the (possibly updated) tools list and tool_choice_name.
+    """
+    if response_schema is not None and not tools:
+        return (
+            [ToolParam(
+                name="structured_output",
+                description="Respond with the JSON structure defined by the schema.",
+                input_schema=response_schema,
+            )],
+            "structured_output",
+        )
+    return tools, tool_choice_name
 
 
 @dataclass
@@ -84,6 +119,7 @@ class LLMClient(ABC):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         """
         Send a structured LLM request and return a normalized response.
@@ -100,7 +136,8 @@ class LLMClient(ABC):
         messages:
             Conversation turns in [{"role": "user"|"assistant", "content": "..."}] format.
         tools:
-            List of tool definitions the model may call.
+            List of tool definitions the model may call. Pass [] when using
+            response_schema (the two modes are mutually exclusive).
         tool_choice_name:
             If set, forces the model to call exactly this tool. If None, the model
             may call any tool or none (auto).
@@ -111,6 +148,13 @@ class LLMClient(ABC):
         temperature:
             Sampling temperature. Ignored when thinking is enabled on Anthropic
             (API forces temperature=1).
+        response_schema:
+            Optional JSON Schema dict. When provided, the provider uses native
+            structured-output / constrained-decoding mode instead of tool calling.
+            For Gemini: uses response_mime_type="application/json" (no MALFORMED
+            possible). For Anthropic: wraps the schema as a single tool (already
+            reliable). Result is always in response.tool_inputs[0]. Mutually
+            exclusive with tools — pass tools=[] when this is set.
 
         Raises
         ------
@@ -120,9 +164,22 @@ class LLMClient(ABC):
             When all models in the fallback list are rate-limited after retries.
         """
         models: list[str] = [model] if isinstance(model, str) else list(model)
-        last_exc: Optional[LLMRateLimitError] = None
 
-        for idx, m in enumerate(models):
+        # Filter out permanently rate-limited models, preserving order.
+        # If ALL models are blacklisted, fall back to the original list
+        # (the rate limit might have expired; better to try than crash).
+        available = [m for m in models if m not in _rate_limited_models]
+        if not available:
+            if _rate_limited_models:
+                logger.warning(
+                    "All models blacklisted (%s); falling back to original list %r",
+                    sorted(_rate_limited_models), models,
+                )
+            available = models
+
+        last_exc: Optional[LLMError] = None
+
+        for idx, m in enumerate(available):
             try:
                 return await self._generate_single(
                     model=m,
@@ -133,27 +190,57 @@ class LLMClient(ABC):
                     thinking=thinking,
                     max_tokens=max_tokens,
                     temperature=temperature,
+                    response_schema=response_schema,
                 )
             except LLMRateLimitError as exc:
+                # Permanent: blacklist this model for the rest of the session.
+                _rate_limited_models.add(m)
                 last_exc = exc
-                if idx < len(models) - 1:
+                if idx < len(available) - 1:
                     logger.warning(
-                        "Rate limit on model %r (attempt %d/%d); falling back to %r",
-                        m, idx + 1, len(models), models[idx + 1],
+                        "Rate limit (429) on %r — blacklisted for session; "
+                        "falling back to %r (%d models remaining)",
+                        m, available[idx + 1], len(available) - idx - 1,
                     )
                     get_tracker().record(FallbackEvent(
                         component="llm_base",
                         trigger="rate_limit",
-                        action="model_fallback",
+                        action="model_fallback_blacklist",
                         details={
                             "from_model": m,
-                            "to_model": models[idx + 1],
-                            "attempt": idx + 1,
-                            "total_models": len(models),
+                            "to_model": available[idx + 1],
+                            "blacklisted": sorted(_rate_limited_models),
                         },
                         severity="warning",
                     ))
-            # Non-rate-limit LLMError propagates immediately (no except clause)
+                else:
+                    logger.error(
+                        "Rate limit (429) on %r — blacklisted; no more models to try", m,
+                    )
+            except LLMOverloadedError as exc:
+                # Temporary: try next model for this call only (no blacklist).
+                last_exc = exc
+                if idx < len(available) - 1:
+                    logger.warning(
+                        "Overloaded (503/529) on %r — temporarily falling back to %r "
+                        "(no blacklist); %d models remaining",
+                        m, available[idx + 1], len(available) - idx - 1,
+                    )
+                    get_tracker().record(FallbackEvent(
+                        component="llm_base",
+                        trigger="overloaded",
+                        action="model_fallback_transient",
+                        details={
+                            "from_model": m,
+                            "to_model": available[idx + 1],
+                        },
+                        severity="warning",
+                    ))
+                else:
+                    logger.error(
+                        "Overloaded (503/529) on %r — no more models to try", m,
+                    )
+            # Non-rate-limit, non-overloaded LLMError propagates immediately
 
         raise last_exc  # type: ignore[misc]  # reached only when all models are exhausted
 
@@ -169,6 +256,7 @@ class LLMClient(ABC):
         thinking: Optional[ThinkingConfig] = None,
         max_tokens: int = 2000,
         temperature: float = 1.0,
+        response_schema: Optional[dict[str, Any]] = None,
     ) -> LLMResponse:
         """Single-model generate call. Implemented by each provider."""
         ...
@@ -185,8 +273,20 @@ class LLMRateLimitError(LLMError):
     exhaustion), after all per-model retries are exhausted.
 
     When model is passed as a list to generate(), this error triggers fallback
-    to the next model. This is a subclass of LLMError so code that only catches
-    LLMError is unaffected.
+    to the next model AND permanently blacklists the model for the session.
+    This is a subclass of LLMError so code that only catches LLMError is unaffected.
+    """
+    pass
+
+
+class LLMOverloadedError(LLMError):
+    """
+    Raised when a call fails due to server overload (HTTP 503/529),
+    after all per-model retries are exhausted.
+
+    When model is passed as a list to generate(), this error triggers fallback
+    to the next model WITHOUT blacklisting. The overloaded condition is transient
+    — future calls should still try the original model first.
     """
     pass
 
